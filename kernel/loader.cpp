@@ -6,12 +6,14 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <mutex>
 #include <alloca.h>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +24,8 @@
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
+#include "lse_tramp.h"
+#include "fp16_tramp.h"
 #include "macho.h"
 #include "path.h"
 #include "signals.h"
@@ -29,6 +33,10 @@
 #include "vm.h"
 
 namespace idroid::loader {
+
+uint32_t g_qc_loops = ~0u;
+bool g_no_fp16_sites = false;
+uint64_t g_lse_lo = 0, g_lse_hi = ~0ull;
 
 SharedCache g_cache;
 uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from LC_BUILD_VERSION
@@ -436,29 +444,259 @@ bool emit_svc_trampoline(uint64_t tramp, uint64_t tramp_len, const std::vector<u
   return true;
 }
 
-void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
+// The pages patch_pages_words makes, kept in a file beside the cache (named for a hash of
+// every page's address and bytes) and mapped from it: the page cache holds one copy for every
+// guest process, which Android can drop and read again, where a page written in each process
+// is that process's own and goes to swap. With 2000 LSE sites (900 host pages) that was
+// 3.5 MB a process, 335 MB for 97 processes measured on a 6 GB phone. Any step that fails
+// leaves the pages written in the process as before.
+bool map_patched_pages(const char* dir, const std::vector<uint64_t>& pages, const uint8_t* bytes) {
+  if (!dir || pages.empty()) return false;
+  uint64_t h = 0xcbf29ce484222325ull;
+  auto mix = [&h](const void* p, size_t n) {
+    for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 0x100000001b3ull;
+  };
+  for (size_t i = 0; i < pages.size(); ++i) mix(&pages[i], sizeof pages[i]), mix(bytes + i * vm::kPage, vm::kPage);
+  char path[path::kMax];
+  snprintf(path, sizeof path, "%s/.idroid-patched-%016llx", dir, (unsigned long long)h);
+  const off_t want = static_cast<off_t>(pages.size() * vm::kPage);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  struct stat st;
+  if (fd >= 0 && (fstat(fd, &st) != 0 || st.st_size != want)) close(fd), fd = -1;
+  if (fd < 0) {  // the first process to need it writes it; a rename makes it whole at once
+    char tmp[path::kMax];
+    snprintf(tmp, sizeof tmp, "%s.%d", path, static_cast<int>(getpid()));
+    int w = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (w < 0) return false;
+    const size_t total = pages.size() * vm::kPage;
+    size_t put = 0;
+    while (put < total) {
+      const ssize_t r = write(w, bytes + put, total - put);
+      if (r <= 0) break;
+      put += static_cast<size_t>(r);
+    }
+    const bool ok = put == total;
+    close(w);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+  }
+  for (size_t i = 0; i < pages.size(); ++i) {  // every page checked before any is mapped
+    uint8_t buf[vm::kPage];
+    if (pread(fd, buf, vm::kPage, static_cast<off_t>(i * vm::kPage)) != static_cast<ssize_t>(vm::kPage) ||
+        memcmp(buf, bytes + i * vm::kPage, vm::kPage) != 0) {
+      close(fd);
+      return false;
+    }
+  }
+  size_t done = 0;
+  for (; done < pages.size(); ++done) {
+    const uint64_t page = pages[done];
+    vm::note_ro_cache_write(page, vm::kPage);
+    if (mmap(reinterpret_cast<void*>(page), vm::kPage, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd,
+             static_cast<off_t>(done * vm::kPage)) == MAP_FAILED)
+      break;
+  }
+  close(fd);
+  for (size_t i = done; i < pages.size(); ++i)  // where mapping failed: written here as before
+    if (!vm::write_code(pages[i], bytes + i * vm::kPage, vm::kPage))
+      fatal("fast-svc patch page %#llx: %s", (unsigned long long)pages[i], strerror(errno));
+  ILOG(kLoad, "patched cache pages: %zu shared from %s", done, path);
+  return true;
+}
+
+void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches, const char* dir) {
   if (patches.empty()) return;
   std::sort(patches.begin(), patches.end());
-  uint8_t page_buf[vm::kPage];
-  for (size_t i = 0; i < patches.size();) {
-    uint64_t page = vm::round_down(patches[i].first);
-    memcpy(page_buf, reinterpret_cast<const void*>(page), vm::kPage);
+  // The pages' bytes in memory of their own, given back when done: from malloc they would
+  // stay in the process's heap (11 MB a process, measured), and go to swap.
+  std::vector<uint64_t> pages;
+  for (size_t i = 0; i < patches.size(); ++i)
+    if (pages.empty() || pages.back() != vm::round_down(patches[i].first)) pages.push_back(vm::round_down(patches[i].first));
+  const size_t len = pages.size() * vm::kPage;
+  void* m = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m == MAP_FAILED) fatal("patched pages: %s", strerror(errno));
+  uint8_t* bytes = static_cast<uint8_t*>(m);
+  for (size_t k = 0, i = 0; k < pages.size(); ++k) {
+    memcpy(bytes + k * vm::kPage, reinterpret_cast<const void*>(pages[k]), vm::kPage);
+    for (; i < patches.size() && vm::round_down(patches[i].first) == pages[k]; ++i)
+      memcpy(bytes + k * vm::kPage + (patches[i].first - pages[k]), &patches[i].second, 4);
+  }
+  if (!map_patched_pages(dir, pages, bytes))
+    for (size_t k = 0; k < pages.size(); ++k)
+      if (!vm::write_code(pages[k], bytes + k * vm::kPage, vm::kPage))
+        fatal("fast-svc patch page %#llx: %s", (unsigned long long)pages[k], strerror(errno));
+  munmap(m, len);
+}
+
+// Sends the shared cache's busiest LSE instructions (measured: lse_hot_sites.inc) to
+// load/store-exclusive trampolines when the host has no LSE, so they stop trapping. A site
+// is left alone unless it still holds the instruction listed for it; sites are grouped so
+// each group's trampolines lie in one page run within B range of all of its sites.
+struct HotSite { uint64_t pc; uint32_t insn; };
+
+// Each of `sites` (in address order) that the cache holds as listed becomes a B to a
+// trampoline emit() writes, in pages near it (one group per 64 MiB of sites).
+void patch_hot_sites(std::vector<std::pair<uint64_t, uint32_t>>& word_patches, const HotSite* sites, size_t nsites,
+                     int (*emit)(uint32_t, uint64_t, uint64_t, uint32_t*), int max_words, const char* what) {
+  const uint64_t kSlot = static_cast<uint64_t>(max_words) * 4, kGroupSpan = 0x04000000ull;  // 64 MiB
+  size_t done = 0, stale = 0;
+  uint32_t words[64];
+  if (max_words > 64) return;
+  for (size_t i = 0; i < nsites;) {
     size_t j = i;
-    while (j < patches.size() && vm::round_down(patches[j].first) == page) {
-      uint64_t off = patches[j].first - page;
-      memcpy(page_buf + off, &patches[j].second, 4);
-      ++j;
+    while (j < nsites && sites[j].pc - sites[i].pc < kGroupSpan) ++j;
+    uint64_t len = vm::round_up((j - i) * kSlot);
+    uint64_t tramp = alloc_trampoline_near(sites[i].pc, sites[j - 1].pc + 4, len);
+    while (!tramp && j - i > 1) {  // the free pages near are few: fewer sites to a group
+      j = i + (j - i) / 2;
+      len = vm::round_up((j - i) * kSlot);
+      tramp = alloc_trampoline_near(sites[i].pc, sites[j - 1].pc + 4, len);
     }
-    if (!vm::write_code(page, page_buf, vm::kPage))
-      fatal("fast-svc patch page %#llx: %s", (unsigned long long)page, strerror(errno));
-    i = j;
+    void* mem = tramp ? mmap(reinterpret_cast<void*>(tramp), len, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) : MAP_FAILED;
+    if (mem == MAP_FAILED) {
+      ILOG(kLoad, "%s trampolines: no room near %#llx for %zu sites", what, (unsigned long long)sites[i].pc, j - i);
+      stale += j - i, i = j;
+      continue;
+    }
+    uint64_t at = tramp;
+    for (; i < j; ++i) {
+      bool mapped = false;  // a site is read only where the cache is mapped
+      for (int r = 0; r < g_nro_ranges && !mapped; ++r)
+        mapped = sites[i].pc >= g_ro_ranges[r].lo && sites[i].pc + 4 <= g_ro_ranges[r].hi;
+      if (!mapped) { ++stale; continue; }
+      uint32_t now;
+      memcpy(&now, reinterpret_cast<const void*>(sites[i].pc), 4);
+      if (now != sites[i].insn)
+        ILOG(kLoad, "%s trampolines: %#llx holds %08x, not %08x", what, (unsigned long long)sites[i].pc, now, sites[i].insn);
+      uint32_t b_insn;
+      const int n = now == sites[i].insn ? emit(now, sites[i].pc, at, words) : 0;
+      if (!n || !encode_b(sites[i].pc, at, &b_insn)) { ++stale; continue; }
+      memcpy(reinterpret_cast<void*>(at), words, n * 4);
+      word_patches.emplace_back(sites[i].pc, b_insn);
+      at += kSlot;
+      ++done;
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(tramp), reinterpret_cast<char*>(tramp + len));
+    if (mprotect(mem, len, PROT_READ | PROT_EXEC) != 0) fatal("%s trampolines: %s", what, strerror(errno));
+    vm::mark(tramp, len, true);
+    if (g_nro_ranges < kMaxRoRanges) g_ro_ranges[g_nro_ranges++] = {tramp, tramp + len};
+    else g_cache_overflow = true;
+  }
+  ILOG(kLoad, "%s trampolines: %zu of %zu hot sites (%zu left trapping)", what, done, nsites, stale);
+}
+
+void patch_shared_cache_hot_lse(std::vector<std::pair<uint64_t, uint32_t>>& word_patches) {
+#if __has_include("lse_hot_sites.inc")
+  if (getauxval(AT_HWCAP) & HWCAP_ATOMICS) return;
+  static const HotSite kSites[] = {
+#include "lse_hot_sites.inc"
+  };
+  size_t b = 0, e = sizeof kSites / sizeof kSites[0];
+  while (b < e && kSites[b].pc < g_lse_lo) ++b;
+  while (e > b && kSites[e - 1].pc >= g_lse_hi) --e;
+  patch_hot_sites(word_patches, kSites + b, e - b, lse_tramp::emit, lse_tramp::kMaxWords, "lse");
+#else
+  (void)word_patches;  // the table is made from Apple's cache: kept out of the public tree
+#endif
+}
+
+// The busiest FP16 instructions of the cache (CoreGraphics' and RenderBox's pixel loops
+// among them), each through a trampoline in single or double precision (fp16_tramp.h).
+void patch_shared_cache_hot_fp16(std::vector<std::pair<uint64_t, uint32_t>>& word_patches) {
+#if __has_include("fp16_hot_sites.inc")
+  if ((getauxval(AT_HWCAP) & HWCAP_FPHP) || g_no_fp16_sites) return;
+  static const HotSite kSites[] = {
+#include "fp16_hot_sites.inc"
+  };
+  patch_hot_sites(word_patches, kSites, sizeof kSites / sizeof kSites[0], fp16_tramp::emit, fp16_tramp::kMaxWords,
+                  "fp16");
+#else
+  (void)word_patches;  // the table is made from Apple's cache: kept out of the public tree
+#endif
+}
+
+#ifdef IDROID_QC_LOOPS
+// QuartzCore's per-pixel FP16 loop (qc_fp16_loop.S) is replaced whole, on a host without
+// FP16, when the cache holds the very function it was written from (every word compared).
+extern "C" char idroid_qc_fp16_loop[], idroid_qc_fp16_loop_end[];
+void patch_shared_cache_qc_loop(std::vector<std::pair<uint64_t, uint32_t>>& word_patches) {
+  if ((getauxval(AT_HWCAP) & HWCAP_FPHP) || !(g_qc_loops & 1)) return;
+  constexpr uint64_t kFn = 0x184598b98ull, kLen = 0x1f8, kHash = 0xe0d10d3e8bbcdf1cull;
+  bool mapped = false;
+  for (int r = 0; r < g_nro_ranges && !mapped; ++r) mapped = kFn >= g_ro_ranges[r].lo && kFn + kLen <= g_ro_ranges[r].hi;
+  if (!mapped) return;
+  uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a over the original function
+  for (uint64_t i = 0; i < kLen; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(kFn)[i]) * 0x100000001b3ull;
+  if (h != kHash) { ILOG(kLoad, "qc fp16 loop: not this cache's (hash %#llx)", (unsigned long long)h); return; }
+  const uint64_t n = idroid_qc_fp16_loop_end - idroid_qc_fp16_loop, len = vm::round_up(n);
+  const uint64_t tramp = alloc_trampoline_near(kFn, kFn + 4, len);
+  void* mem = tramp ? mmap(reinterpret_cast<void*>(tramp), len, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) : MAP_FAILED;
+  uint32_t b_insn;
+  if (mem == MAP_FAILED || !encode_b(kFn, tramp, &b_insn)) return;
+  memcpy(mem, idroid_qc_fp16_loop, n);
+  __builtin___clear_cache(reinterpret_cast<char*>(tramp), reinterpret_cast<char*>(tramp + len));
+  if (mprotect(mem, len, PROT_READ | PROT_EXEC) != 0) fatal("qc fp16 loop: %s", strerror(errno));
+  vm::mark(tramp, len, true);
+  if (g_nro_ranges < kMaxRoRanges) g_ro_ranges[g_nro_ranges++] = {tramp, tramp + len};
+  else g_cache_overflow = true;
+  word_patches.emplace_back(kFn, b_insn);
+  ILOG(kLoad, "qc fp16 loop: replaced at %#llx", (unsigned long long)tramp);
+}
+
+// Two more of QuartzCore's FP16 pixel loops (qc_fp16_loops2.S): each loop, not its function,
+// is replaced, entered by a B at its first instruction and left by a B (the stand-in's last
+// word) to the instruction after it; done only where the code is the one they were written
+// from: the whole function for the first, the loop for the second (whose function fwprep
+// changes elsewhere: its PAC instructions).
+extern "C" char idroid_qc_loop2[], idroid_qc_loop2_end[], idroid_qc_loop3[], idroid_qc_loop3_end[];
+extern "C" char idroid_qc_loop4[], idroid_qc_loop4_end[], idroid_qc_loop5[], idroid_qc_loop5_end[];
+void patch_shared_cache_qc_loops2(std::vector<std::pair<uint64_t, uint32_t>>& word_patches) {
+  if (getauxval(AT_HWCAP) & HWCAP_FPHP) return;
+  static const struct { uint64_t fn, len, hash, entry, exit; char *b, *e; } kLoops[] = {
+      {0x184598d90ull, 0x42c, 0x7ebb35138d28229dull, 0x184598d90ull + 0x168, 0x184598d90ull + 0x414, idroid_qc_loop2, idroid_qc_loop2_end},
+      {0x184598d90ull + 0x514, 0x98, 0x3c73a2b5687b485eull, 0x184598d90ull + 0x514, 0x184598d90ull + 0x5ac, idroid_qc_loop3, idroid_qc_loop3_end},
+      {0x1845b2e14ull + 0x50, 0x14c, 0x46a24c392664b689ull, 0x1845b2e14ull + 0x50, 0x1845b2e14ull + 0x19c, idroid_qc_loop4, idroid_qc_loop4_end},
+      {0x1845b2e14ull + 0x1f4, 0x148, 0x86bd1ee3f7410f1bull, 0x1845b2e14ull + 0x1f4, 0x1845b2e14ull + 0x33c, idroid_qc_loop5, idroid_qc_loop5_end},
+  };
+  for (const auto& l : kLoops) {
+    if (!(g_qc_loops >> (1 + (&l - kLoops)) & 1)) continue;  // bit 0 is qc_fp16_loop.S's
+    bool mapped = false;
+    for (int r = 0; r < g_nro_ranges && !mapped; ++r) mapped = l.fn >= g_ro_ranges[r].lo && l.fn + l.len <= g_ro_ranges[r].hi;
+    if (!mapped) continue;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint64_t i = 0; i < l.len; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(l.fn)[i]) * 0x100000001b3ull;
+    if (h != l.hash) { ILOG(kLoad, "qc fp16 loop %#llx: not this cache's", (unsigned long long)l.entry); continue; }
+    const uint64_t n = l.e - l.b, len = vm::round_up(n);
+    const uint64_t tramp = alloc_trampoline_near(l.entry, l.exit + 4, len);
+    void* mem = tramp ? mmap(reinterpret_cast<void*>(tramp), len, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) : MAP_FAILED;
+    uint32_t in_b, out_b;
+    if (mem == MAP_FAILED || !encode_b(l.entry, tramp, &in_b) || !encode_b(tramp + n - 4, l.exit, &out_b)) continue;
+    memcpy(mem, l.b, n);
+    memcpy(reinterpret_cast<void*>(tramp + n - 4), &out_b, 4);
+    __builtin___clear_cache(reinterpret_cast<char*>(tramp), reinterpret_cast<char*>(tramp + len));
+    if (mprotect(mem, len, PROT_READ | PROT_EXEC) != 0) fatal("qc fp16 loop: %s", strerror(errno));
+    vm::mark(tramp, len, true);
+    if (g_nro_ranges < kMaxRoRanges) g_ro_ranges[g_nro_ranges++] = {tramp, tramp + len};
+    else g_cache_overflow = true;
+    word_patches.emplace_back(l.entry, in_b);
+    ILOG(kLoad, "qc fp16 loop %#llx: replaced at %#llx", (unsigned long long)l.entry, (unsigned long long)tramp);
   }
 }
+#else
+// The QuartzCore loop stand-ins (qc_fp16_loop*.S) are written from Apple's code: they are
+// kept out of the public tree, and without them the loops trap as before.
+void patch_shared_cache_qc_loop(std::vector<std::pair<uint64_t, uint32_t>>&) {}
+void patch_shared_cache_qc_loops2(std::vector<std::pair<uint64_t, uint32_t>>&) {}
+#endif
 
 // Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
 // guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
 // userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
-void patch_shared_cache_fast_svc() {
+void patch_shared_cache_fast_svc(const char* host_dir) {
   const uint64_t base = g_cache.base;
   if (!base) return;
   uint32_t images[2];  // imagesOffset, imagesCount
@@ -543,7 +781,11 @@ void patch_shared_cache_fast_svc() {
     }
   }
 
-  patch_pages_words(word_patches);
+  patch_shared_cache_hot_lse(word_patches);
+  patch_shared_cache_qc_loop(word_patches);
+  patch_shared_cache_qc_loops2(word_patches);
+  patch_shared_cache_hot_fp16(word_patches);
+  patch_pages_words(word_patches, host_dir);
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
@@ -619,7 +861,7 @@ void map_shared_cache(const char* guest_dir) {
     else if (!identity::mac()) restore_replaced_words(host);
   }
   if (identity::phone()) set_counter_rate();
-  patch_shared_cache_fast_svc();
+  patch_shared_cache_fast_svc(host);
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -687,6 +929,86 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   vm::reset();
   vm::clear_ro_cache_dirty();
   map_shared_cache(guest_dir);
+}
+
+// sd680: every LSE instruction in the __text of an image dyld maps from a file (a plugin, an
+// app's framework: none of them in lse_hot_sites.inc, which covers the shared cache) to a
+// trampoline, on a host without LSE, so it stops trapping (VirtualAudio.plugin's atomics took
+// audiomxd ~700k traps a stretch). Called while the mapping is still writable; `addr` must hold
+// the image's mach header. An image with data in code is left alone, as words of data could
+// decode as LSE; so are sites with no room for a trampoline within B range.
+void patch_image_lse(uint64_t addr, uint64_t len) {
+  if (getauxval(AT_HWCAP) & HWCAP_ATOMICS) return;
+  if (len < 32 || *reinterpret_cast<const uint32_t*>(addr) != 0xFEEDFACFu) return;
+  const uint32_t ncmds = *reinterpret_cast<const uint32_t*>(addr + 16);
+  const uint32_t sizeofcmds = *reinterpret_cast<const uint32_t*>(addr + 20);
+  if (32ull + sizeofcmds > len) return;
+  uint64_t text_lo = 0, text_hi = 0, seg_fileoff = 0;
+  bool have_seg = false;
+  for (uint64_t off = 32, i = 0; i < ncmds && off + 8 <= 32ull + sizeofcmds; ++i) {
+    const uint32_t cmd = *reinterpret_cast<const uint32_t*>(addr + off);
+    const uint32_t size = *reinterpret_cast<const uint32_t*>(addr + off + 4);
+    if (size < 8 || off + size > 32ull + sizeofcmds) return;
+    if (cmd == 0x29 /* LC_DATA_IN_CODE */ && size >= 16 && *reinterpret_cast<const uint32_t*>(addr + off + 12))
+      return;
+    if (cmd == 0x19 && size >= 72 && !strncmp(reinterpret_cast<const char*>(addr + off + 8), "__TEXT", 16)) {
+      seg_fileoff = *reinterpret_cast<const uint64_t*>(addr + off + 40);
+      have_seg = true;
+      const uint32_t nsects = *reinterpret_cast<const uint32_t*>(addr + off + 64);
+      for (uint32_t k = 0; k < nsects && 72ull + (k + 1) * 80 <= size; ++k) {
+        const uint64_t sc = addr + off + 72 + k * 80;
+        if (strncmp(reinterpret_cast<const char*>(sc), "__text", 16)) continue;
+        const uint64_t ssize = *reinterpret_cast<const uint64_t*>(sc + 40);
+        const uint32_t soff = *reinterpret_cast<const uint32_t*>(sc + 48);
+        text_lo = soff, text_hi = static_cast<uint64_t>(soff) + ssize;
+      }
+    }
+    off += size;
+  }
+  if (!have_seg || seg_fileoff != 0 || text_hi <= text_lo || text_hi > len) return;
+  std::vector<uint64_t> sites;
+  uint32_t words[64];
+  for (uint64_t a = addr + ((text_lo + 3) & ~3ull); a + 4 <= addr + text_hi; a += 4)
+    if (lse_tramp::emit(*reinterpret_cast<const uint32_t*>(a), a, a, words)) sites.push_back(a);
+  if (sites.empty()) return;
+  const uint64_t kSlot = lse_tramp::kMaxWords * 4;
+  size_t done = 0;
+  for (size_t i = 0; i < sites.size();) {
+    size_t j = i;
+    while (j < sites.size() && sites[j] - sites[i] < 0x04000000ull) ++j;
+    uint64_t tlen = vm::round_up((j - i) * kSlot), tramp = 0;
+    void* mem = MAP_FAILED;
+    // vm::allocate marks the range taken under its lock (another thread may be mapping);
+    // the guest range is reserved in the host already, so the trampoline maps over it.
+    tramp = vm::allocate(tlen, vm::round_up(sites[j - 1] + 4));
+    if (tramp && (tramp + tlen - sites[i] > 0x07800000ull || tramp < sites[i])) {
+      vm::release(tramp, tlen);
+      tramp = 0;
+    }
+    if (tramp) mem = mmap(reinterpret_cast<void*>(tramp), tlen, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mem == MAP_FAILED && tramp) vm::release(tramp, tlen);
+    if (mem == MAP_FAILED) {
+      ILOG(kLoad, "image lse trampolines: no room after %#llx", (unsigned long long)sites[j - 1]);
+      i = j;
+      continue;
+    }
+    uint64_t at = tramp;
+    for (; i < j; ++i) {
+      uint32_t b_insn;
+      const uint32_t insn = *reinterpret_cast<const uint32_t*>(sites[i]);
+      const int n = lse_tramp::emit(insn, sites[i], at, words);
+      if (!n || !encode_b(sites[i], at, &b_insn)) continue;
+      memcpy(reinterpret_cast<void*>(at), words, n * 4);
+      *reinterpret_cast<uint32_t*>(sites[i]) = b_insn;
+      at += kSlot;
+      ++done;
+    }
+    __builtin___clear_cache(reinterpret_cast<char*>(tramp), reinterpret_cast<char*>(tramp + tlen));
+    mprotect(mem, tlen, PROT_READ | PROT_EXEC);
+  }
+  __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
+  ILOG(kLoad, "image lse trampolines at %#llx: %zu of %zu sites", (unsigned long long)addr, done, sites.size());
 }
 
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {

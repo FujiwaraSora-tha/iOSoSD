@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "rawfile.h"
 #include "fileport.h"
 #include "identity.h"
 #include "ipc.h"
@@ -296,9 +297,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       char marker[path::kMax + 32];
       snprintf(marker, sizeof marker, "%s/../ikernel.reboot", path::root());
       const char* word = halt ? "halt\n" : "restart\n";
-      FILE* f = fopen(marker, "w");
-      bool written = f && fputs(word, f) >= 0;
-      if (f && fclose(f) != 0) written = false;
+      const bool written = rawfile::write(marker, word, strlen(word));
       if (!written) {
         logf("ikernel: %s: %s", marker, strerror(errno));
         unlink(marker);  // a partial file is no answer; the status still is

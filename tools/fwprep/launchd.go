@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v16\n"
+const launchdPruneVersion = "p1-2-v16-sd680-1\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -28,6 +28,21 @@ const launchdPruneVersion = "p1-2-v16\n"
 // (bluetoothd, wifid, WirelessRadioManager, PerfPowerServices, seld, aonsensed,
 // biometrickitd.pearl, mobileactivationd, manageddeviced, sleepd) are intentionally NOT here.
 var launchdDisabledLabels = []string{
+	// sd680 (a 6 GB phone): background work no app waits on, which with 130 guest processes
+	// filled RAM and swap and got iOS killed by Android's lmkd: Siri's voice assistant, software
+	// update, Maps sync and routing, Find My beaconing, iCloud music, emergency alerts,
+	// diagnostics, USB sync. (Not those launchdReenabledLabels names: each broke something.)
+	"com.apple.systemvoiceassistant",
+	"com.apple.softwareupdateservicesd",
+	"com.apple.OTATaskingAgent",
+	"com.apple.Maps.mapssyncd",
+	"com.apple.navd",
+	"com.apple.maps.destinationd",
+	"com.apple.findmy.findmybeaconingd",
+	"com.apple.itunescloudd",
+	"com.apple.safetyalertsd",
+	"com.apple.symptomsd-diag",
+	"com.apple.atc",
 	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
 	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
 	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an

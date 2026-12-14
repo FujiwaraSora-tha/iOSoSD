@@ -46,7 +46,11 @@ struct Entry {
   Getter get;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+// Read once, at static initialization, before any thread: bionic's sysconf reads it with fopen,
+// whose lock a forked guest may inherit held by another thread of its parent (MobileAssetEarly-
+// BootTask hung forever there under launchd).
+const int kNcpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+int ncpu() { return kNcpu; }
 int hwcap(unsigned long bit) { return (getauxval(AT_HWCAP) & bit) != 0 ? 1 : 0; }
 int hwcap2(unsigned long bit) { return (getauxval(AT_HWCAP2) & bit) != 0 ? 1 : 0; }
 int64_t memsize() {

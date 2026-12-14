@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -315,9 +316,65 @@ func plainPauth(w uint32) uint32 {
 	return 0
 }
 
-// Images whose code checks itself: corecrypto's FIPS self-test at start-up hashes its own
-// __TEXT and fails on any change to it (launchd then stops the boot).
-var codeKeep = map[string]bool{"/usr/lib/system/libcorecrypto.dylib": true}
+// Images whose code checks itself: corecrypto's FIPS self-test at start-up computes an
+// HMAC-SHA256, with an empty key, of its own __TEXT,__text and compares it with the 32 bytes
+// of __TEXT,__fips_hmacs (launchd stops the boot when they differ). sd680: its code is
+// rewritten like any other's, and the HMAC is computed again over the rewritten __text and
+// stored in __fips_hmacs, so the self-test still passes; left alone, its 1500 RETAB and the
+// rest trapped in every process that hashes or signs (some 700 a second each).
+var codeSelfCheck = map[string]bool{"/usr/lib/system/libcorecrypto.dylib": true}
+
+// hasFipsHmacs is whether the image has a __TEXT,__fips_hmacs of an HMAC-SHA256's size.
+func hasFipsHmacs(b []byte, cmds [][3]uint64) bool {
+	for _, c := range cmds {
+		lc, size := c[0], c[2]
+		if c[1] != lcSegment64 || size < 72 {
+			continue
+		}
+		nsects := uint64(le.Uint32(b[lc+64:]))
+		for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
+			if string(bytes.TrimRight(b[s:s+16], "\x00")) == "__fips_hmacs" &&
+				string(bytes.TrimRight(b[s+16:s+32], "\x00")) == "__TEXT" && le.Uint64(b[s+40:]) == sha256.Size {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resealFips stores in __TEXT,__fips_hmacs the HMAC-SHA256 (empty key) of __TEXT,__text, both
+// found by name in the load commands. False when either is missing or not wholly in b.
+func resealFips(b []byte, m mapping, cmds [][3]uint64) bool {
+	var text, hmacs [2]uint64 // file offset, size
+	for _, c := range cmds {
+		lc, size := c[0], c[2]
+		if c[1] != lcSegment64 || size < 72 {
+			continue
+		}
+		nsects := uint64(le.Uint32(b[lc+64:]))
+		for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
+			sect := string(bytes.TrimRight(b[s:s+16], "\x00"))
+			seg := string(bytes.TrimRight(b[s+16:s+32], "\x00"))
+			addr, ssize := le.Uint64(b[s+32:]), le.Uint64(b[s+40:])
+			if seg != "__TEXT" || addr < m.addr || addr+ssize > m.addr+m.size {
+				continue
+			}
+			switch sect {
+			case "__text":
+				text = [2]uint64{m.foff + addr - m.addr, ssize}
+			case "__fips_hmacs":
+				hmacs = [2]uint64{m.foff + addr - m.addr, ssize}
+			}
+		}
+	}
+	if text[1] == 0 || hmacs[1] != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, nil)
+	mac.Write(b[text[0] : text[0]+text[1]])
+	copy(b[hmacs[0]:hmacs[0]+hmacs[1]], mac.Sum(nil))
+	return true
+}
 
 // rewriteStubs rewrites the stubs of an executable mapping that holds no image. A call
 // from one image to another goes through a stub, which loads the target from the caller's
@@ -360,9 +417,11 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 			cmds = append(cmds, [3]uint64{lc, uint64(cmd), size})
 			lc += size
 		}
-		if codeKeep[installName(b, cmds)] {
-			continue
+		selfCheck := codeSelfCheck[installName(b, cmds)]
+		if selfCheck && !hasFipsHmacs(b, cmds) {
+			continue // a self-check this code does not know how to keep
 		}
+		before := n
 		for _, c := range cmds {
 			lc, size := c[0], c[2]
 			if c[1] != lcSegment64 || size < 72 {
@@ -384,12 +443,18 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 					if p == 0 && o.Ldar {
 						p = plainLdapr(w)
 					}
+					if p == 0 && o.Pacga {
+						p = plainPacga(w)
+					}
 					if p != 0 {
 						le.PutUint32(b[off:], p)
 						n++
 					}
 				}
 			}
+		}
+		if selfCheck && n != before {
+			resealFips(b, m, cmds)
 		}
 	}
 	if images == 0 && o.NoPauth {
@@ -658,6 +723,25 @@ func applyCodePatches(b []byte) (int, error) {
 type Options struct {
 	Ldar    bool // LDAPR to LDAR: for a host without RCpc
 	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
+	Pacga   bool // PACGA to AND: for a host without generic PAuth (see plainPacga)
+}
+
+// plainPacga rewrites PACGA Xd, Xn, Xm, which a host without FEAT_PACQARMA5/IMP's generic
+// authentication traps at (CoreFoundation's __CFRuntimeCreateInstance among the busiest
+// sites measured on a Galaxy A05s), to AND Xd, Xn, #0xFFFFFFFF00000000: like PACGA it gives
+// the top half a value from Xn and the bottom half zero, the same for the same input, which
+// is all a check of a code made by the same instruction needs (ikernel's emulation keys it
+// at random per process, so no code made elsewhere is checked). Xm, the modifier, no longer
+// counts. Rd 31, XZR to PACGA, would be SP to AND: that one becomes a NOP.
+func plainPacga(w uint32) uint32 {
+	if w&0xFFE0FC00 != 0x9AC03000 {
+		return 0
+	}
+	rd, rn := w&31, w>>5&31
+	if rd == 31 {
+		return insnNop
+	}
+	return 0x92607C00 | rn<<5 | rd
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
@@ -673,6 +757,7 @@ func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
 	return Options{
 		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
 		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
+		Pacga:   linux && arm64 && !hwcap(hwcapPACG),
 	}
 }
 
@@ -680,6 +765,7 @@ const (
 	atHWCap    = 16
 	hwcapLRCPC = 1 << 15
 	hwcapPACA  = 1 << 30
+	hwcapPACG  = 1 << 31
 )
 
 // hostHWCap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
@@ -923,6 +1009,41 @@ func refreshMacCachePatches(root string) error {
 	return writeFileAtomic(stamp, []byte(macCachePatchVersion))
 }
 
+// rewriteCache makes the one-for-one rewrites alone (rewriteCode), in a prepared cache: for
+// an option the preparation did not have (LDAPR on a phone whose fwprep left it). Each
+// rewrite takes away its own pattern, so it is safe on a cache that has some already;
+// unlike prepareCache it applies no rebase, which may be done only once.
+func rewriteCache(dir string, o Options) (int, error) {
+	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, p := range all {
+		if !cacheFileName.MatchString(filepath.Base(p)) {
+			continue
+		}
+		if err := mapFile(p, func(b []byte) error {
+			if !strings.HasPrefix(string(b[:7]), "dyld_v1") {
+				return nil
+			}
+			maps, err := plainMappings(b)
+			if err != nil {
+				return err
+			}
+			for _, m := range maps {
+				if m.initp&4 != 0 {
+					total += rewriteCode(b, m, o)
+				}
+			}
+			return nil
+		}); err != nil {
+			return total, fmt.Errorf("%s: %w", filepath.Base(p), err)
+		}
+	}
+	return total, nil
+}
+
 // cloneCache puts the firmware's cache files from src into dir, as clones where the file
 // system has them (APFS: only the blocks the preparation changes take space), for
 // prepareCache to prepare: the main file and its subcaches, not the symbols, the atlas or
@@ -960,8 +1081,13 @@ func cacheCmd(args []string) error {
 	fl := flag.NewFlagSet("cache", flag.ExitOnError)
 	from := fl.String("from", "", "the firmware's cache directory, copied into DIR first (DIR is otherwise prepared in place)")
 	patchOnly := fl.Bool("patch-only", false, "only the code patches, in a prepared DIR")
+	rewriteOnly := fl.Bool("rewrite-only", false, "only the one-for-one instruction rewrites (-ldar, -nopauth), in a prepared DIR")
+	rewriteFilesOnly := fl.Bool("rewrite-files", false, "the same rewrites in every Mach-O under DIR (the root), the cache's files excepted")
+	dry := fl.Bool("n", false, "with -rewrite-files: only count")
+	backup := fl.String("backup", "", "with -rewrite-files: first copy each file to be changed here, at its path under DIR")
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
+	fl.BoolVar(&o.Pacga, "pacga", o.Pacga, "rewrite PACGA to AND, for a device without generic PAuth (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
@@ -970,6 +1096,16 @@ func cacheCmd(args []string) error {
 	dir := fl.Arg(0)
 	if *patchOnly {
 		return patchCache(dir)
+	}
+	if *rewriteFilesOnly {
+		files, n, err := rewriteFiles(dir, o, *dry, *backup)
+		fmt.Printf("rewritten %d in %d files\n", n, files)
+		return err
+	}
+	if *rewriteOnly {
+		n, err := rewriteCache(dir, o)
+		fmt.Printf("rewritten %d\n", n)
+		return err
 	}
 	if *from != "" {
 		if err := cloneCache(*from, dir); err != nil {

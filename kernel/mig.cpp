@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "mig.h"
+#include "rawfile.h"
 
 #include <cstdio>
 #include <fcntl.h>
@@ -173,14 +174,20 @@ class Reply {
   bool complex_ = false;
 };
 
-int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
+// Read once, at static initialization, before any thread: bionic's sysconf reads it with fopen,
+// whose lock a forked guest may inherit held by another thread of its parent (MobileAssetEarly-
+// BootTask hung forever there under launchd).
+const int kNcpu = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+int ncpu() { return kNcpu; }
 
 // mach/processor_info.h and mach/machine.h: four cumulative natural_t
 // counters per processor, in user, system, idle, nice order.
 void processor_load(uint32_t* ticks, int count) {
-  if (FILE* stat = fopen("/proc/stat", "re")) {
+  char raw[8192];
+  if (rawfile::read("/proc/stat", raw, sizeof raw) > 0) {
     char line[512];
-    while (fgets(line, sizeof line, stat)) {
+    size_t pos = 0;
+    while (rawfile::next_line(raw, &pos, line, sizeof line)) {
       int cpu;
       unsigned long long user, nice, system, idle, wait, irq, soft;
       if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu", &cpu, &user, &nice,
@@ -191,7 +198,6 @@ void processor_load(uint32_t* ticks, int count) {
       row[2] = idle + wait;
       row[3] = nice;
     }
-    fclose(stat);
     return;
   }
   // Android apps often cannot read /proc/stat. cpuidle exposes aggregate
@@ -205,12 +211,10 @@ void processor_load(uint32_t* ticks, int count) {
     for (;; ++state) {
       char path[128];
       snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpuidle/state%d/time", cpu, state);
-      FILE* f = fopen(path, "re");
-      if (!f) break;
+      char num[32];
+      if (rawfile::read(path, num, sizeof num) <= 0) break;
       unsigned long long us;
-      int got = fscanf(f, "%llu", &us);
-      fclose(f);
-      if (got != 1) break;
+      if (sscanf(num, "%llu", &us) != 1) break;
       idle += us;
     }
     if (state && idle <= elapsed) {
@@ -228,11 +232,12 @@ uint64_t memsize() {
 // HOST_VM_INFO64 reports counts in guest pages (16 KiB), even on 4 KiB hosts.
 uint32_t vm_stats(int32_t* out, uint32_t cap) {
   uint32_t v[40] = {};
-  FILE* f = fopen("/proc/meminfo", "re");
-  if (f) {
+  char raw[8192];
+  if (rawfile::read("/proc/meminfo", raw, sizeof raw) > 0) {
     char line[128], key[32];
     unsigned long long kb = 0;
-    while (fgets(line, sizeof line, f)) {
+    size_t pos = 0;
+    while (rawfile::next_line(raw, &pos, line, sizeof line)) {
       if (sscanf(line, "%31s %llu", key, &kb) != 2) continue;
       uint32_t pages = static_cast<uint32_t>(kb / 16);
       if (!strcmp(key, "MemFree:")) v[0] = pages;
@@ -243,7 +248,6 @@ uint32_t vm_stats(int32_t* out, uint32_t cap) {
       else if (!strcmp(key, "Active(file):") || !strcmp(key, "Inactive(file):")) v[34] += pages;
       else if (!strcmp(key, "Active(anon):") || !strcmp(key, "Inactive(anon):")) v[35] += pages;
     }
-    fclose(f);
   }
   uint32_t n = cap < 40 ? cap : 40;
   memcpy(out, v, n * 4);

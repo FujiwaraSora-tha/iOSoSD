@@ -42,11 +42,11 @@ final class Setup {
     static long storageNeededLocal(Context c) {
         return storageNeededWhole(c) - FirmwareDownload.total(c);
     }
-
-    /** The processor's features ikernel needs (README): LSE atomics. */
-    private static final String[] CPU_REQUIRED = {"atomics"};
+    /** The processor's features ikernel needs (README): none left; LSE atomics are emulated
+     *  (slowly: every one traps) on a processor without them (sd680 fork). */
+    private static final String[] CPU_REQUIRED = {};
     /** Those it can do without: rewritten in the shared cache, the rest done in software. */
-    private static final String[] CPU_EMULATED = {"lrcpc", "jscvt", "paca", "pacg", "sha3"};
+    private static final String[] CPU_EMULATED = {"atomics", "ilrcpc", "lrcpc", "jscvt", "paca", "pacg", "sha3"};
 
     private Setup() { }
 

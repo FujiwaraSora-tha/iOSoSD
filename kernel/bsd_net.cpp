@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "commpage.h"
+#include "rawfile.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
@@ -1682,23 +1683,27 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
   {
     char pathbuf[path::kMax + 32];
     snprintf(pathbuf, sizeof pathbuf, "%s/../network-dns", path::root());
-    if (FILE* f = fopen(pathbuf, "r")) {
+    char raw[1024];
+    if (rawfile::read(pathbuf, raw, sizeof raw) >= 0) {
       char line[128];
-      while (nservers < 4 && fgets(line, sizeof line, f)) {
+      size_t pos = 0;
+      while (nservers < 4 && rawfile::next_line(raw, &pos, line, sizeof line)) {
         char ip[96];
         if (sscanf(line, " %95s", ip) == 1) add_server(ip);
       }
-      fclose(f);
     }
   }
-  if (FILE* f = fopen("/etc/resolv.conf", "r")) {
-    char line[256];
-    while (nservers < 4 && fgets(line, sizeof line, f)) {
-      char ip[96];
-      if (sscanf(line, " nameserver %95s", ip) != 1) continue;
-      add_server(ip);
+  {
+    char raw[4096];
+    if (rawfile::read("/etc/resolv.conf", raw, sizeof raw) >= 0) {
+      char line[256];
+      size_t pos = 0;
+      while (nservers < 4 && rawfile::next_line(raw, &pos, line, sizeof line)) {
+        char ip[96];
+        if (sscanf(line, " nameserver %95s", ip) != 1) continue;
+        add_server(ip);
+      }
     }
-    fclose(f);
   }
   if (nservers == 0) return;
 

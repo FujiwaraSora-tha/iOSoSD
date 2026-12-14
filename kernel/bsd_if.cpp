@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "darwin.h"
+#include "rawfile.h"
 #include "path.h"
 #include "proc.h"
 #include "trap.h"
@@ -99,17 +100,18 @@ NetIfInfo net_if_info() {
   // source, even during handover, before taking its prefix or next hop.
   char file[path::kMax + 32];
   snprintf(file, sizeof file, "%s/../network-v4", path::root());
-  if (FILE* f = fopen(file, "rb")) {
-    uint32_t entry[4];  // address, mask, gateway and default route presence in network order
-    while (fread(entry, sizeof entry, 1, f) == 1) {
+  {
+    alignas(uint32_t) char raw[16 * 64 + 1];
+    const long got = rawfile::read(file, raw, sizeof raw);
+    for (long at = 0; got > 0 && at + 16 <= got; at += 16) {
+      uint32_t entry[4];  // address, mask, gateway and default route presence in network order
+      memcpy(entry, raw + at, sizeof entry);
       if (entry[0] != info.addr) continue;
       info.mask = entry[1];
       info.gateway = entry[2];
       info.has_default = entry[3] != 0;
-      fclose(f);
       return info;
     }
-    fclose(f);
   }
   // A stacked CLAT link can supply IPv4 while LinkProperties lists only
   // the parent IPv6 link. Match the actual source on Linux in that case

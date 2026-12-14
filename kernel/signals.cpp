@@ -893,6 +893,10 @@ bool emulate_sysreg(ucontext_t* uc) {
   return true;
 }
 
+// The guest context of the instruction a SIGILL handler on this thread is emulating
+// (isa_compat), for kDumpSignal: a thread that spends its time in emulation is found there.
+thread_local ucontext_t* t_emulating = nullptr;
+
 // kDumpSignal. The thread the process's signal reaches sends it on to each of the others,
 // one at a time so that their lines do not mix, and then answers for itself.
 void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
@@ -919,7 +923,22 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
   }
   ThreadHost* th = current_thread();
   ucontext_t* g = vm::in_guest(uc->uc_mcontext.pc) ? uc : th ? th->in_call : nullptr;
-  if (!g) {
+  // Most of an emulated instruction's time is the host kernel's delivery of its SIGILL, so a
+  // dump that finds the thread out of guest code mostly finds it at the very start of that
+  // SIGILL's handler, the guest's context still in x2 (idroid_signal_entry, before its call).
+  ucontext_t* emu = t_emulating;
+  const uint64_t entry = reinterpret_cast<uint64_t>(&idroid_signal_entry);
+  if (!g && !emu && uc->uc_mcontext.pc >= entry && uc->uc_mcontext.pc <= entry + 0x40 &&
+      uc->uc_mcontext.regs[0] == SIGILL)
+    emu = reinterpret_cast<ucontext_t*>(uc->uc_mcontext.regs[2]);
+  if (!g && emu) {
+    auto& m = emu->uc_mcontext;
+    uint32_t insn = 0;
+    memcpy(&insn, reinterpret_cast<void*>(m.pc), 4);
+    logf("ikernel: thread %d (%s pid %d): emulating %08x pc %#llx lr %#llx", self, g_exe_path,
+         proc::self_pid(), insn, (unsigned long long)m.pc, (unsigned long long)m.regs[30]);
+    log_guest_frames(m.regs[29]);
+  } else if (!g) {
     logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
   } else {
     auto& m = g->uc_mcontext;
@@ -1059,7 +1078,12 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
-      if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
+      if (si->si_code == ILL_ILLOPC) {
+        t_emulating = uc;
+        const bool done = isa_compat::emulate(uc);
+        t_emulating = nullptr;
+        if (done) return;
+      }
       if (emulate_sysreg(uc)) return;
       crash_report(sig, si, uc, "illegal instruction");
       break;

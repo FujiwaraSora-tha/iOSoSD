@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "proc.h"
+#include "rawfile.h"
 
 #include "battery.h"
 #include "fileport.h"
@@ -501,13 +502,15 @@ void shed_under_pressure() {
   if (!last_ns.compare_exchange_strong(last, now)) return;
 
   long total_kb = 0, avail_kb = 0;
-  if (FILE* f = fopen("/proc/meminfo", "r")) {
-    char line[128];
-    while (fgets(line, sizeof line, f)) {
-      if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
-      if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
+  {
+    char raw[8192], line[128];
+    size_t pos = 0;
+    if (rawfile::read("/proc/meminfo", raw, sizeof raw) > 0) {
+      while (rawfile::next_line(raw, &pos, line, sizeof line)) {
+        if (sscanf(line, "MemTotal: %ld", &total_kb) == 1) continue;
+        if (sscanf(line, "MemAvailable: %ld", &avail_kb) == 1) break;
+      }
     }
-    fclose(f);
   }
   if (total_kb <= 0) return;
   long pct = avail_kb * 100 / total_kb;

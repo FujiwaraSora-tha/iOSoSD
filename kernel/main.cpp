@@ -101,6 +101,12 @@ int main(int argc, char** argv) {
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
+    else if (!strcmp(argv[i], "--no-qc-loops")) loader::g_qc_loops = 0;
+    else if (!strcmp(argv[i], "--lse-sites") && i + 2 < argc) {
+      loader::g_lse_lo = strtoull(argv[++i], nullptr, 16);
+      loader::g_lse_hi = strtoull(argv[++i], nullptr, 16);
+    } else if (!strcmp(argv[i], "--no-fp16-sites")) loader::g_no_fp16_sites = true;
+    else if (!strcmp(argv[i], "--qc-loops") && i + 1 < argc) loader::g_qc_loops = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 16));
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if (!strcmp(argv[i], "--guest-env") && i + 1 < argc && proc::g_nguest_env < 16)
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];

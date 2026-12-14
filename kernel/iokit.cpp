@@ -1451,7 +1451,14 @@ void swap_end(Swap swap) {
     // frame_hint gets queued_ns, and swaps_blank() works.
     if (swap.waits.empty() && swap.signals.empty() && (!gpu::present() || gpu::kept_from_here())) {
       hold.unlock();
+      // (No GPU: the compositor drew the frame itself, and here it is shown at once.)
+      const uint64_t taken_ms = frames_now_ms();
       if (swap.surface) present(swap.id, swap.surface);
+      if (log_on(Log::kFrames)) {
+        static std::mutex note_lock;
+        std::lock_guard<std::mutex> note(note_lock);
+        frames_note(taken_ms, taken_ms);
+      }
       return;
     }
     g_swaps.clear();

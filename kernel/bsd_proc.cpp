@@ -9,6 +9,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "rawfile.h"
 #include "darwin.h"
 #include "identity.h"
 #include "loader.h"
@@ -43,10 +44,9 @@ void task_counters(int pid, uint8_t* b) {
   if (clk_tck <= 0 || page_size <= 0) return;
   char path[64], line[1024];
   snprintf(path, sizeof path, "/proc/%d/stat", hp);
-  FILE* file = fopen(path, "re");
-  if (!file) return;
-  const char* end = fgets(line, sizeof line, file) ? strrchr(line, ')') : nullptr;
-  fclose(file);
+  if (rawfile::read(path, line, sizeof line) <= 0) return;
+  if (char* nl = strchr(line, '\n')) nl[1] = 0;
+  const char* end = strrchr(line, ')');
   if (!end) return;
   unsigned long long user = 0, system = 0;
   long long pages = 0;

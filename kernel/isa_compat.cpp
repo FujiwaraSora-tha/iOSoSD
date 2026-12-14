@@ -6,6 +6,7 @@
 #include <sys/auxv.h>
 #include <sys/random.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <array>
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
+#include <initializer_list>
 
 #include "lock.h"
 #include "log.h"
@@ -23,7 +25,7 @@
 namespace idroid::isa_compat {
 namespace {
 
-bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3;
+bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3, g_lse, g_rcpc2, g_fp16;
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -85,7 +87,7 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
 
 // Software PACGA yields a keyed 32-bit code in the upper half of the result.
 // Keep the key across guest forks so related processes compute the same code.
-uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
+[[maybe_unused]] uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
   const auto [k0, k1] = g_generic_key;
   uint64_t v0 = 0x736f6d6570736575ull ^ k0;
   uint64_t v1 = 0x646f72616e646f6dull ^ k1;
@@ -283,6 +285,273 @@ bool sha3(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
+// Whether [addr, addr + size) is guest memory the host can read now, looked at without
+// touching it so a bad guest operand fails here and not inside the signal handler.
+bool readable(uint64_t addr, unsigned size) {
+  if (!vm::range_in_guest(addr, size)) return false;
+  uint8_t probe[16];
+  iovec local{probe, size};
+  iovec remote{reinterpret_cast<void*>(addr), size};
+  const int saved_errno = errno;
+  const auto bytes = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  errno = saved_errno;
+  return bytes == static_cast<ssize_t>(size);
+}
+
+// ---- LSE (Armv8.1 atomics), for hosts without them (Cortex-A53/A55-class, A73: SD680).
+// Each instruction is done with the host's LL/SC atomics at the same or a stronger
+// ordering: none -> relaxed, A -> acquire, L -> release, AL -> seq_cst (LDAXR/STLXR); a
+// failed CAS is acquire if A. Tested apart from ikernel (decoder, 84480 semantic cases,
+// multithreaded counters and message passing on a Snapdragon 680).
+enum LseOp { kAdd, kClr, kEor, kSet, kSmax, kSmin, kUmax, kUmin, kSwp, kCas, kCasp };
+struct Lse { int op, size, acq, rel, rs, rn, rt; };  // size: bytes (per register for CASP)
+
+bool lse_decode(uint32_t w, Lse* d) {
+  d->rs = (w >> 16) & 31, d->rn = (w >> 5) & 31, d->rt = w & 31;
+  if ((w & 0x3F200C00u) == 0x38200000u) {  // LD<op>/SWP: size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt
+    const unsigned o3 = (w >> 15) & 1, opc = (w >> 12) & 7;
+    if (o3 && opc != 0) return false;      // o3=1 opc=100 is LDAPR; the rest unallocated
+    d->op = o3 ? kSwp : static_cast<int>(opc);
+    d->size = 1 << (w >> 30), d->acq = (w >> 23) & 1, d->rel = (w >> 22) & 1;
+    return true;
+  }
+  if ((w & 0x3FA07C00u) == 0x08A07C00u) {  // CAS: size 001000 1 L 1 Rs o0 11111 Rn Rt
+    d->op = kCas, d->size = 1 << (w >> 30), d->acq = (w >> 22) & 1, d->rel = (w >> 15) & 1;
+    return true;
+  }
+  if ((w & 0xBFA07C00u) == 0x08207C00u) {  // CASP: 0 sz 001000 0 L 1 Rs o0 11111 Rn Rt
+    if ((d->rs | d->rt) & 1) return false;  // odd register pair: unallocated
+    d->op = kCasp, d->size = (w >> 30) & 1 ? 8 : 4, d->acq = (w >> 22) & 1, d->rel = (w >> 15) & 1;
+    return true;
+  }
+  return false;
+}
+
+uint64_t reg(const mcontext_t& m, int n) { return n == 31 ? 0 : m.regs[n]; }
+void set_reg(mcontext_t& m, int n, uint64_t v) { if (n != 31) m.regs[n] = v; }
+
+template <typename T, typename S, int MO, int FAIL>
+__attribute__((noinline)) void lse_op(const Lse& d, mcontext_t& m, uint64_t addr) {
+  T* p = reinterpret_cast<T*>(addr);
+  const T v = static_cast<T>(reg(m, d.rs));
+  T old;
+  switch (d.op) {
+    case kAdd: old = __atomic_fetch_add(p, v, MO); break;
+    case kClr: old = __atomic_fetch_and(p, static_cast<T>(~v), MO); break;
+    case kEor: old = __atomic_fetch_xor(p, v, MO); break;
+    case kSet: old = __atomic_fetch_or(p, v, MO); break;
+    case kSwp: old = __atomic_exchange_n(p, v, MO); break;
+    case kCas:
+      old = v;
+      __atomic_compare_exchange_n(p, &old, static_cast<T>(reg(m, d.rt)), false, MO, FAIL);
+      set_reg(m, d.rs, old);
+      return;
+    default: {
+      old = __atomic_load_n(p, __ATOMIC_RELAXED);
+      T nv;
+      do {
+        switch (d.op) {
+          case kSmax: nv = static_cast<S>(old) > static_cast<S>(v) ? old : v; break;
+          case kSmin: nv = static_cast<S>(old) < static_cast<S>(v) ? old : v; break;
+          case kUmax: nv = old > v ? old : v; break;
+          default: nv = old < v ? old : v; break;
+        }
+      } while (!__atomic_compare_exchange_n(p, &old, nv, true, MO, FAIL));
+    }
+  }
+  set_reg(m, d.rt, old);
+}
+
+// CASP: a 2x32 pair is one 64-bit CAS, a 2x64 pair one 128-bit CAS; the first register of
+// each pair is at the lower address.
+template <int MO, int FAIL>
+__attribute__((noinline)) void lse_casp(const Lse& d, mcontext_t& m, uint64_t addr) {
+  if (d.size == 4) {
+    uint64_t old = static_cast<uint32_t>(reg(m, d.rs)) | uint64_t{static_cast<uint32_t>(reg(m, d.rs + 1))} << 32;
+    const uint64_t nv = static_cast<uint32_t>(reg(m, d.rt)) | uint64_t{static_cast<uint32_t>(reg(m, d.rt + 1))} << 32;
+    __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(addr), &old, nv, false, MO, FAIL);
+    set_reg(m, d.rs, static_cast<uint32_t>(old));
+    set_reg(m, d.rs + 1, old >> 32);
+  } else {
+    unsigned __int128 old = reg(m, d.rs) | static_cast<unsigned __int128>(reg(m, d.rs + 1)) << 64;
+    const unsigned __int128 nv = reg(m, d.rt) | static_cast<unsigned __int128>(reg(m, d.rt + 1)) << 64;
+    __atomic_compare_exchange_n(reinterpret_cast<unsigned __int128*>(addr), &old, nv, false, MO, FAIL);
+    set_reg(m, d.rs, static_cast<uint64_t>(old));
+    set_reg(m, d.rs + 1, static_cast<uint64_t>(old >> 64));
+  }
+}
+
+using LseFn = void (*)(const Lse&, mcontext_t&, uint64_t);
+#define IDROID_LSE_WIDTH(T, S)                                                           \
+  {lse_op<T, S, __ATOMIC_RELAXED, __ATOMIC_RELAXED>, lse_op<T, S, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE>, \
+   lse_op<T, S, __ATOMIC_RELEASE, __ATOMIC_RELAXED>, lse_op<T, S, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE>}
+constexpr LseFn kLse[5][4] = {  // [log2 size, or 4 for CASP][acq | rel << 1]
+    IDROID_LSE_WIDTH(uint8_t, int8_t), IDROID_LSE_WIDTH(uint16_t, int16_t),
+    IDROID_LSE_WIDTH(uint32_t, int32_t), IDROID_LSE_WIDTH(uint64_t, int64_t),
+    {lse_casp<__ATOMIC_RELAXED, __ATOMIC_RELAXED>, lse_casp<__ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE>,
+     lse_casp<__ATOMIC_RELEASE, __ATOMIC_RELAXED>, lse_casp<__ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE>}};
+#undef IDROID_LSE_WIDTH
+
+// Misaligned or unreadable operands are left to fault as the hardware would (without
+// LSE2, an unaligned atomic is an alignment fault). Read-only guest memory is not probed:
+// a write there faults in the handler; write-held and copy-on-write snapshot memory is
+// let through by the fault handler first (signals.cpp), and the instruction goes again.
+bool lse(mcontext_t& m, const Lse& d) {
+  const uint64_t addr = d.rn == 31 ? m.sp : m.regs[d.rn];
+  const unsigned bytes = d.op == kCasp ? 2u * d.size : static_cast<unsigned>(d.size);
+  if ((addr & (bytes - 1)) || !readable(addr, bytes)) return false;
+  kLse[d.op == kCasp ? 4 : __builtin_ctz(d.size)][d.acq | d.rel << 1](d, m, addr);
+  m.pc += 4;
+  return true;
+}
+
+// ---- LDAPUR/STLUR (Armv8.4 RCpc with an unscaled offset): size 011001 opc 0 imm9 00 Rn Rt.
+// opc 00 STLUR, 01 LDAPUR, 10 LDAPURS to X, 11 LDAPURS to W. Done as an acquire load or a
+// release store; misaligned ones (allowed on Apple's LSE2 cores) as a fenced plain access.
+bool rcpc2(mcontext_t& m, uint32_t insn) {
+  const unsigned size = 1u << (insn >> 30), opc = (insn >> 22) & 3;
+  if (opc >= 2 && (size == 8 || (size == 4 && opc == 3))) return false;  // unallocated
+  const unsigned rn = (insn >> 5) & 31, rt = insn & 31;
+  const int imm = static_cast<int>((insn >> 12) & 0x1ff) - static_cast<int>((insn >> 12) & 0x100) * 2;
+  const uint64_t addr = (rn == 31 ? m.sp : m.regs[rn]) + imm;
+  if (!readable(addr, size)) return false;
+  const bool aligned = !(addr & (size - 1));
+  if (opc == 0) {
+    const uint64_t v = reg(m, rt);
+    if (!aligned) {
+      __atomic_thread_fence(__ATOMIC_RELEASE);
+      memcpy(reinterpret_cast<void*>(addr), &v, size);
+    } else switch (size) {
+      case 1: __atomic_store_n(reinterpret_cast<uint8_t*>(addr), v, __ATOMIC_RELEASE); break;
+      case 2: __atomic_store_n(reinterpret_cast<uint16_t*>(addr), v, __ATOMIC_RELEASE); break;
+      case 4: __atomic_store_n(reinterpret_cast<uint32_t*>(addr), v, __ATOMIC_RELEASE); break;
+      default: __atomic_store_n(reinterpret_cast<uint64_t*>(addr), v, __ATOMIC_RELEASE); break;
+    }
+  } else {
+    uint64_t v = 0;
+    if (!aligned) {
+      memcpy(&v, reinterpret_cast<void*>(addr), size);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    } else switch (size) {
+      case 1: v = __atomic_load_n(reinterpret_cast<uint8_t*>(addr), __ATOMIC_ACQUIRE); break;
+      case 2: v = __atomic_load_n(reinterpret_cast<uint16_t*>(addr), __ATOMIC_ACQUIRE); break;
+      case 4: v = __atomic_load_n(reinterpret_cast<uint32_t*>(addr), __ATOMIC_ACQUIRE); break;
+      default: v = __atomic_load_n(reinterpret_cast<uint64_t*>(addr), __ATOMIC_ACQUIRE); break;
+    }
+    if (opc >= 2) {
+      const unsigned shift = 64 - 8 * size;
+      v = static_cast<uint64_t>(static_cast<int64_t>(v << shift) >> shift);
+      if (opc == 3) v = static_cast<uint32_t>(v);
+    }
+    set_reg(m, rt, v);
+  }
+  m.pc += 4;
+  return true;
+}
+
+// ---- How often the slow path runs: one log line a second at most, per process, while
+// emulated instructions are being trapped (the number that decides whether a host without
+// LSE is usable: a trap costs some 8-11 us on a Snapdragon 680).
+uint64_t g_count_lse, g_count_rcpc2, g_count_fp16, g_count_other, g_next_report_ns;
+
+uint64_t coarse_ns() {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+// Where the traps are: a small open-addressed table of trapping PCs (kind in the top byte
+// of the key's count), its 12 busiest logged and cleared every 10 s. A PC that finds no
+// slot in 8 probes is not counted: the table is a sample, not a census.
+constexpr int kHotSlots = 4096;
+struct Hot { uint64_t pc, n; uint32_t insn; int32_t pid; };
+Hot g_hot[kHotSlots];
+uint64_t g_next_hot_ns;
+
+// The instruction and the process are kept with the PC when it is entered: a table inherited
+// across fork and exec holds PCs of an image the process no longer maps (reading them back
+// faulted in ikernel), and the process's own report skips another's entries.
+void hot(uint64_t pc, unsigned kind, uint32_t insn) {
+  uint64_t h = (pc >> 2) * 0x9E3779B97F4A7C15ull;
+  for (int i = 0; i < 8; ++i) {
+    Hot& e = g_hot[(h >> 52) + i & (kHotSlots - 1)];
+    uint64_t k = __atomic_load_n(&e.pc, __ATOMIC_RELAXED);
+    if (k == 0) {
+      uint64_t zero = 0;
+      if (__atomic_compare_exchange_n(&e.pc, &zero, pc, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        k = pc;
+        __atomic_store_n(&e.insn, insn, __ATOMIC_RELAXED);
+        __atomic_store_n(&e.pid, static_cast<int32_t>(getpid()), __ATOMIC_RELAXED);
+      } else {
+        k = zero;
+      }
+    }
+    if (k == pc) {
+      __atomic_fetch_add(&e.n, 1 | static_cast<uint64_t>(kind) << 56, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+}
+
+void report_hot(uint64_t now) {
+  uint64_t due = __atomic_load_n(&g_next_hot_ns, __ATOMIC_RELAXED);
+  if (now < due || !__atomic_compare_exchange_n(&g_next_hot_ns, &due, now + 10000000000ull, false,
+                                                __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    return;
+  Hot top[12] = {};
+  const int32_t self = static_cast<int32_t>(getpid());
+  for (Hot& e : g_hot) {
+    const uint32_t insn = __atomic_load_n(&e.insn, __ATOMIC_RELAXED);
+    const int32_t pid = __atomic_load_n(&e.pid, __ATOMIC_RELAXED);
+    const uint64_t pc = __atomic_exchange_n(&e.pc, 0, __ATOMIC_RELAXED);
+    const uint64_t n = __atomic_exchange_n(&e.n, 0, __ATOMIC_RELAXED);
+    if (!pc || !due || pid != self) continue;
+    int at = 12;
+    while (at > 0 && (top[at - 1].n & ((1ull << 56) - 1)) < (n & ((1ull << 56) - 1))) --at;
+    if (at == 12) continue;
+    for (int j = 11; j > at; --j) top[j] = top[j - 1];
+    top[at] = {pc, n, insn, pid};
+  }
+  static const char* const kKind[] = {"lse", "rcpc2", "fp16", "other"};
+  for (const Hot& t : top) {
+    if (!t.pc) break;
+    logf("isa_compat: hot pc %#llx insn %08x %s %llu (pid %d)", static_cast<unsigned long long>(t.pc), t.insn,
+         kKind[(t.n >> 56) & 3], static_cast<unsigned long long>(t.n & ((1ull << 56) - 1)), getpid());
+  }
+}
+
+void count(uint64_t* counter, uint64_t pc, uint32_t insn) {
+  __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
+  hot(pc, counter == &g_count_lse ? 0 : counter == &g_count_rcpc2 ? 1 : counter == &g_count_fp16 ? 2 : 3, insn);
+  const uint64_t now = coarse_ns();
+  report_hot(now);
+  uint64_t due = __atomic_load_n(&g_next_report_ns, __ATOMIC_RELAXED);
+  if (now < due) return;
+  if (!__atomic_compare_exchange_n(&g_next_report_ns, &due, now + 1000000000ull, false,
+                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    return;
+  const uint64_t l = __atomic_exchange_n(&g_count_lse, 0, __ATOMIC_RELAXED);
+  const uint64_t r = __atomic_exchange_n(&g_count_rcpc2, 0, __ATOMIC_RELAXED);
+  const uint64_t f = __atomic_exchange_n(&g_count_fp16, 0, __ATOMIC_RELAXED);
+  const uint64_t o = __atomic_exchange_n(&g_count_other, 0, __ATOMIC_RELAXED);
+  if (due) logf("isa_compat: traps in %llu ms: lse %llu rcpc2 %llu fp16 %llu other %llu (pid %d)",
+                static_cast<unsigned long long>((now - due) / 1000000 + 1000),
+                static_cast<unsigned long long>(l), static_cast<unsigned long long>(r),
+                static_cast<unsigned long long>(f), static_cast<unsigned long long>(o), getpid());
+}
+
+#include "isa_fp16.inc"
+
+// The guest's FPCR as FP16 instructions find it, logged the first time and whenever it changes
+// (per process): the stand-ins for QuartzCore's loops (qc_fp16_loop*.S) widen halves with
+// FCVT, which FPCR.AHP changes and FP16 arithmetic does not.
+uint64_t g_last_fpcr = ~0ull;
+void note_fpcr(fpsimd_context* fp) {
+  if (!fp || __atomic_load_n(&g_last_fpcr, __ATOMIC_RELAXED) == fp->fpcr) return;
+  __atomic_store_n(&g_last_fpcr, static_cast<uint64_t>(fp->fpcr), __ATOMIC_RELAXED);
+  logf("isa_compat: guest fpcr %#x at fp16 trap (pid %d)", fp->fpcr, getpid());
+}
+
 }  // namespace
 
 void init() {
@@ -292,12 +561,15 @@ void init() {
   g_generic_pac = !(hwcap & HWCAP_PACG);
   g_rcpc = !(hwcap & HWCAP_LRCPC);
   g_sha3 = !(hwcap & HWCAP_SHA3);
+  g_lse = !(hwcap & HWCAP_ATOMICS);
+  g_rcpc2 = !(hwcap & HWCAP_ILRCPC);
+  g_fp16 = !(hwcap & HWCAP_FPHP);
   if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
-  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3)
-    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
-         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "",
-         g_rcpc ? " RCpc" : "", g_sha3 ? " SHA3" : "");
+  if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3 || g_lse || g_rcpc2 || g_fp16)
+    ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
+         g_address_pac ? " address PAuth" : "", g_generic_pac ? " PACGA" : "", g_rcpc ? " RCpc" : "",
+         g_sha3 ? " SHA3" : "", g_lse ? " LSE" : "", g_rcpc2 ? " RCpc2" : "", g_fp16 ? " FP16" : "");
 }
 
 // The host lets a guest read these counters only where its kernel enables them at EL0 (CNTKCTL_EL1),
@@ -356,8 +628,40 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
-  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3) return false;
+  if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3 && !g_lse && !g_rcpc2 && !g_fp16)
+    return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
+  if (g_lse) {
+    Lse d;
+    if (lse_decode(insn, &d)) {
+      count(&g_count_lse, m.pc, insn);
+      return lse(m, d);
+    }
+  }
+  if (g_rcpc2 && (insn & 0x3F200C00u) == 0x19000000u) {
+    count(&g_count_rcpc2, m.pc, insn);
+    return rcpc2(m, insn);
+  }
+  if (g_fp16 && ((insn & 0xFFE00000u) == 0x1EE00000u || (insn & 0x7FE0FC00u) == 0x1EE00000u ||
+                 (insn & 0xFFC00000u) == 0x1FC00000u)) {
+    auto* fp = fp_context(m);
+    note_fpcr(fp);
+    if (fp && fp16::emulate(m, fp, insn)) {
+      count(&g_count_fp16, m.pc, insn);
+      return true;
+    }
+  }
+  // Advanced SIMD half precision: bits 27:24 0111 (vector, op0 0x0) or 1111 (by element),
+  // with bit 28 for the scalar forms.
+  if (g_fp16 && (insn & 0x8E000000u) == 0x0E000000u) {
+    auto* fp = fp_context(m);
+    note_fpcr(fp);
+    if (fp && fp16::simd(m, fp, insn)) {
+      count(&g_count_fp16, m.pc, insn);
+      return true;
+    }
+  }
+  if (g_lse || g_rcpc2 || g_fp16) count(&g_count_other, m.pc, insn);
   if (g_jscvt && (insn & 0xfffffc00u) == 0x1e7e0000u)
     return jscvt(m, insn);
   if (g_sha3 && (insn & 0xff000000u) == 0xce000000u)
@@ -366,7 +670,11 @@ bool emulate(ucontext_t* uc) {
     const unsigned rd = insn & 31;
     const unsigned rn = (insn >> 5) & 31;
     const unsigned rm = (insn >> 16) & 31;
-    if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+    // As fwprep -pacga rewrites the cache's (AND Xd, Xn, #0xFFFFFFFF00000000): a code made
+    // here and one made by rewritten cache code must agree. generic_code, the keyed code it
+    // gave before, is left unused.
+    (void)rm;
+    if (rd != 31) m.regs[rd] = (rn == 31 ? 0 : m.regs[rn]) & 0xFFFFFFFF00000000ull;
     m.pc += 4;
     return true;
   }

@@ -21,6 +21,8 @@ add_executable(ikernel
   kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
+  kernel/lse_tramp.cpp
+  kernel/fp16_tramp.cpp
   kernel/entry.S
   kernel/trap.cpp
   kernel/bsd.cpp
@@ -49,5 +51,12 @@ add_executable(ikernel
   kernel/threads.cpp
   kernel/kevent.cpp
 )
+
+# The QuartzCore FP16 loop stand-ins are written from Apple's code and kept out of the public
+# tree; a local tree that has them builds them in.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/kernel/qc_fp16_loop.S)
+  target_sources(ikernel PRIVATE kernel/qc_fp16_loop.S kernel/qc_fp16_loops2.S kernel/qc_fp16_loops3.S)
+  target_compile_definitions(ikernel PRIVATE IDROID_QC_LOOPS)
+endif()
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)

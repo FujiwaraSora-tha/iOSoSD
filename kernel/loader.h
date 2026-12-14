@@ -17,6 +17,15 @@ struct SharedCache {
   uint64_t dynamic_offset = 0, dynamic_size = 0;
 };
 extern SharedCache g_cache;
+// --qc-loops MASK (hex): which of QuartzCore's FP16 pixel loops get their stand-ins
+// (qc_fp16_loop*.S), bit 0 the first; the rest trap as before. --no-qc-loops is 0. To tell what
+// each stand-in changes on screen.
+extern uint32_t g_qc_loops;
+// --no-fp16-sites: leave the busiest FP16 instructions of the cache trapping, rather than
+// each through a trampoline (fp16_tramp.h, fp16_hot_sites.inc).
+extern bool g_no_fp16_sites;
+// --lse-sites LO HI (hex): only the hot LSE sites from LO up to HI get trampolines.
+extern uint64_t g_lse_lo, g_lse_hi;
 extern uint32_t g_platform;  // LC_BUILD_VERSION platform: 1 macOS, 2 iOS
 inline bool is_macos() { return g_platform == 1; }
 
@@ -46,6 +55,8 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+// sd680: LSE in a file-mapped image's __text to trampolines (no-LSE host); mapping writable.
+void patch_image_lse(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 
