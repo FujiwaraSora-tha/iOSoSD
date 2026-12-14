@@ -1,33 +1,20 @@
-<p align="center">
-  <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
-</p>
-
-<h1 align="center">iDroid</h1>
+<h1 align="center">iOSoSD</h1>
 
 <p align="center">
-  Run unmodified iOS natively on Android, inside an ordinary app.<br>
-  No flashing. No root. No CPU emulation.
+  iOS on a Snapdragon 680: an unofficial port, based on
+  <a href="https://github.com/tiann/iDroid">iDroid</a>.
 </p>
-
-<p align="center">
-  <a href="https://idroid.run/">Website</a> ·
-  <a href="https://github.com/tiann/iDroid/releases/latest">Download APK</a> ·
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Demo Video</a> ·
-  <a href="KNOWN-ISSUES.md">Known Issues</a> ·
-  <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>
-</p>
-
 
 > [!IMPORTANT]
-> **This is an unofficial fork: iOSoSD, a port of iDroid to the Snapdragon 680.**
-> It is not made or supported by the iDroid authors: please do not report its problems
-> upstream. The rest of this README, from "iDroid runs an unmodified iOS system" on, is
-> upstream's and describes iDroid itself.
+> iOSoSD is a fork of iDroid. It is not made, endorsed or supported by the iDroid authors:
+> please do not report its problems to them. "iDroid" and its picture belong to that
+> project ([TRADEMARKS.md](TRADEMARKS.md)); this fork uses them only to say where it
+> comes from. Below the line, the README is upstream's and describes iDroid itself.
 
-## iOSoSD: iDroid on the Snapdragon 680
+## About iOSoSD
 
 The branch [`sd680-v0.7.1`](https://github.com/FujiwaraSora-tha/iOSoSD/tree/sd680-v0.7.1)
-is iDroid v0.7.1 changed to run on a **Samsung Galaxy A05s** (Snapdragon 680, Android 15,
+is based on iDroid v0.7.1, changed to run on a **Samsung Galaxy A05s** (Snapdragon 680, Android 15,
 6 GB RAM), whose CPU lacks features upstream iDroid requires.
 
 ### What is different from upstream
@@ -73,12 +60,14 @@ to the emulation instead (slower, same results).
 
 ### ภาษาไทย (สรุป)
 
-iOSoSD คือ iDroid v0.7.1 ที่ดัดแปลงให้รันบน Galaxy A05s (Snapdragon 680) ซึ่ง CPU ไม่มี
+iOSoSD คือโปรเจกต์ที่ต่อยอดจาก iDroid v0.7.1 ดัดแปลงให้รันบน Galaxy A05s (Snapdragon 680) ซึ่ง CPU ไม่มี
 LSE, RCpc, FP16 และ PAuth: ikernel จำลองคำสั่งเหล่านี้แทน เข้า Home Screen ได้ด้วย GPU
 และเปิดเว็บได้ แต่ยังช้า (3-14 fps) และแรมตึง ควรปิดแอปอื่นก่อนเปิด
-โปรเจกต์นี้ไม่ใช่ของทีม iDroid อย่าแจ้งปัญหาของ fork นี้ไปที่ repo ต้นฉบับ
+โปรเจกต์นี้ไม่ใช่ของทีม iDroid อย่าแจ้งปัญหาของ iOSoSD ไปที่ repo ต้นฉบับ
 
 ---
+
+# Upstream: iDroid
 
 iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
 on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
