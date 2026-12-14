@@ -25,8 +25,15 @@ if [ -z "$VERSION_CODE" ]; then
   [ -n "$VERSION_CODE" ] || { VERSION_CODE=1; echo "build-apk.sh: no git history: version code 1"; }
 fi
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen"
-"$BT/aapt2" compile --dir app/res -o "$O/res.zip"
-"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest app/AndroidManifest.xml --java "$O/gen" \
+# The manifest and the shortcuts name the package in three places aapt2 does not rename
+# (a task affinity, the log provider's authority, the shortcuts' target): @APP_ID@ there.
+PKG="${APP_ID:-dev.idroid.panel}"
+mkdir -p "$O/app/res"
+cp -R app/res/. "$O/app/res/"
+sed "s/@APP_ID@/$PKG/g" app/res/xml/shortcuts.xml > "$O/app/res/xml/shortcuts.xml"
+sed "s/@APP_ID@/$PKG/g" app/AndroidManifest.xml > "$O/app/AndroidManifest.xml"
+"$BT/aapt2" compile --dir "$O/app/res" -o "$O/res.zip"
+"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest "$O/app/AndroidManifest.xml" --java "$O/gen" \
   ${APP_ID:+--rename-manifest-package "$APP_ID"} \
   --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" "$O/res.zip"
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find app/src "$O/gen" -name '*.java')
@@ -172,7 +179,14 @@ mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 KS=build/debug.keystore
 [ -f "$KS" ] || keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug -keyalg RSA \
   -keysize 2048 -validity 10000 -dname "CN=iDroid debug" >/dev/null 2>&1
-"$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+# A release is signed with RELEASE_KEYSTORE, its password in RELEASE_KS_PASS (read by
+# apksigner from the environment, never on the command line); local builds with the debug key.
+if [ -n "$RELEASE_KEYSTORE" ]; then
+  [ -n "$RELEASE_KS_PASS" ] || { echo "build-apk.sh: RELEASE_KS_PASS not set" >&2; exit 1; }
+  "$BT/apksigner" sign --ks "$RELEASE_KEYSTORE" --ks-pass env:RELEASE_KS_PASS --out "$O/idroid.apk" "$O/aligned.apk"
+else
+  "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
+fi
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"
 # iOSoSD names its APKs iOSD-<iDroid version>-<chip>-<CPU|GPU><build>.apk, e.g.
