@@ -17,6 +17,67 @@
   <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>
 </p>
 
+
+> [!IMPORTANT]
+> **This is an unofficial fork: iOSoSD, a port of iDroid to the Snapdragon 680.**
+> It is not made or supported by the iDroid authors: please do not report its problems
+> upstream. The rest of this README, from "iDroid runs an unmodified iOS system" on, is
+> upstream's and describes iDroid itself.
+
+## iOSoSD: iDroid on the Snapdragon 680
+
+The branch [`sd680-v0.7.1`](https://github.com/FujiwaraSora-tha/iOSoSD/tree/sd680-v0.7.1)
+is iDroid v0.7.1 changed to run on a **Samsung Galaxy A05s** (Snapdragon 680, Android 15,
+6 GB RAM), whose CPU lacks features upstream iDroid requires.
+
+### What is different from upstream
+
+| The phone lacks | What this fork does |
+| --- | --- |
+| **LSE atomics** (FEAT_LSE) | `ikernel` emulates the instructions on trap (`isa_compat`), and can send the busiest sites to load/store-exclusive trampolines (`lse_tramp`). This is not a complete or exact model of LSE: see "Limits" below. |
+| **RCpc** (FEAT_LRCPC2) | Emulated on trap, then rewritten in place where the page allows. |
+| **FP16** (FEAT_FP16) | Emulated on trap in single or double precision (`isa_fp16.inc`, `fp16_tramp`). |
+| **Pointer authentication** | Handled as in upstream v0.7 (#1126); in addition `fwprep` rewrites corecrypto and reseals its FIPS HMAC, so its self-test passes without PAC traps. |
+| **Memory** (6 GB phone) | The cache pages `ikernel` patches at load are mapped from one shared file instead of copied into each process (about 1 GB less for ~100 processes, measured on the A05s), and 11 more background daemons are disabled. |
+
+Other fixes: `/proc` and config files are read without stdio (`kernel/rawfile.h`), which
+stopped boots hanging at the Apple logo when a forked child inherited a held stdio lock; the
+GPU path accepts the Adreno 610 (16-bit storage optional).
+
+### Status on the Galaxy A05s
+
+Measured on one phone (iOS 27.2.1, 24B156), not a promise for others:
+
+- Boots to the Home Screen with the GPU (Adreno 610), first boot about 5 minutes.
+- Safari opens web pages, including Google sign-in.
+- Slow: 3-14 frames a second reach the screen; the compositor spends most of each second
+  waiting for GPU completions.
+- Memory is tight: with Android's other apps open, Android's low-memory killer can close
+  iDroid. Close other apps first.
+- Known problems: the lock-screen wallpaper extension crashes and the wallpaper flickers;
+  iOS can stall for a while when swap fills.
+
+### Building
+
+Build as upstream does (see [Documentation](#documentation)). One difference: the tables of
+hot LSE/FP16 sites and the QuartzCore loop stand-ins are made from Apple's shared cache, so
+they are **not in this repository**. Without them the build succeeds and those sites trap
+to the emulation instead (slower, same results).
+
+### Limits
+
+- Emulating LSE with load/store-exclusive loops is not a full model of LSE (forward-progress
+  and ordering guarantees differ), so some guest code may behave differently than on Apple
+  hardware.
+- Only the Galaxy A05s has been tried.
+
+### ภาษาไทย (สรุป)
+
+iOSoSD คือ iDroid v0.7.1 ที่ดัดแปลงให้รันบน Galaxy A05s (Snapdragon 680) ซึ่ง CPU ไม่มี
+LSE, RCpc, FP16 และ PAuth: ikernel จำลองคำสั่งเหล่านี้แทน เข้า Home Screen ได้ด้วย GPU
+และเปิดเว็บได้ แต่ยังช้า (3-14 fps) และแรมตึง ควรปิดแอปอื่นก่อนเปิด
+โปรเจกต์นี้ไม่ใช่ของทีม iDroid อย่าแจ้งปัญหาของ fork นี้ไปที่ repo ต้นฉบับ
+
 ---
 
 iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
