@@ -175,3 +175,6 @@ KS=build/debug.keystore
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android --out "$O/idroid.apk" "$O/aligned.apk"
 ls -l "$O/idroid.apk"
 echo "build-apk.sh: version $VERSION_NAME ($VERSION_CODE)"
+# iOSoSD names its APKs iOSD-<iDroid version>-<chip>-<CPU|GPU><build>.apk, e.g.
+# iOSD-0.7.1-SD680-GPU23.apk: APK_NAME gives that name, a copy of idroid.apk beside it.
+if [ -n "$APK_NAME" ]; then cp "$O/idroid.apk" "$O/$APK_NAME" && echo "build-apk.sh: $O/$APK_NAME"; fi
