@@ -1,234 +1,122 @@
 <h1 align="center">iOSoSD</h1>
 
 <p align="center">
-  iOS on a Snapdragon 680: an unofficial port, based on
-  <a href="https://github.com/tiann/iDroid">iDroid</a>.
+  iOS 27 on a Snapdragon 680 phone, inside an Android app.<br>
+  An unofficial port, based on <a href="https://github.com/tiann/iDroid">iDroid</a>.
 </p>
 
 > [!IMPORTANT]
-> iOSoSD is a fork of iDroid. It is not made, endorsed or supported by the iDroid authors:
-> please do not report its problems to them. "iDroid" and its picture belong to that
-> project ([TRADEMARKS.md](TRADEMARKS.md)); this fork uses them only to say where it
-> comes from. Below the line, the README is upstream's and describes iDroid itself.
+> iOSoSD is an experiment for one phone, not a finished product. It is a fork of iDroid and
+> is not made, endorsed or supported by the iDroid authors: please do not report its problems
+> to them. "iDroid" and its picture belong to that project ([TRADEMARKS.md](TRADEMARKS.md)).
 
-## About iOSoSD
+## What it is
 
-The branch [`sd680-v0.7.1`](https://github.com/FujiwaraSora-tha/iOSoSD/tree/sd680-v0.7.1)
-is based on iDroid v0.7.1, changed to run on a **Samsung Galaxy A05s** (Snapdragon 680, Android 15,
-6 GB RAM), whose CPU lacks features upstream iDroid requires.
+[iDroid](https://github.com/tiann/iDroid) runs an unmodified iOS on Android phones, natively on
+the phone's arm64 CPU: a program, `ikernel`, stands in for Apple's kernel. It needs a fairly
+recent CPU: one with LSE atomics (ARMv8.1), and iOS's code also uses RCpc, FP16 and pointer
+authentication instructions.
 
-### What is different from upstream
+The Snapdragon 680 (Cortex-A53 and A73 cores) has none of these. iOSoSD makes iDroid run on it
+anyway: `ikernel` catches each missing instruction and carries it out itself, and sends the
+busiest ones to small stand-in routines so they stop being caught.
 
-| The phone lacks | What this fork does |
+## Status
+
+Measured on one phone: **Samsung Galaxy A05s** (SM-A057F, Snapdragon 680, Adreno 610,
+Android 15, 6 GB RAM), with iOS 27.2.1 (24B156) for iPhone 14.
+
+| | |
 | --- | --- |
-| **LSE atomics** (FEAT_LSE) | `ikernel` emulates the instructions on trap (`isa_compat`), and can send the busiest sites to load/store-exclusive trampolines (`lse_tramp`). This is not a complete or exact model of LSE: see "Limits" below. |
-| **RCpc** (FEAT_LRCPC2) | Emulated on trap, then rewritten in place where the page allows. |
-| **FP16** (FEAT_FP16) | Emulated on trap in single or double precision (`isa_fp16.inc`, `fp16_tramp`). |
-| **Pointer authentication** | Handled as in upstream v0.7 (#1126); in addition `fwprep` rewrites corecrypto and reseals its FIPS HMAC, so its self-test passes without PAC traps. |
-| **Memory** (6 GB phone) | The cache pages `ikernel` patches at load are mapped from one shared file instead of copied into each process (about 1 GB less for ~100 processes, measured on the A05s), and 11 more background daemons are disabled. |
+| **Boots** | To the Home Screen, with the GPU. The first boot takes about 5 minutes. |
+| **Works** | Home Screen, Settings, Safari (web pages, including Google sign-in). |
+| **Speed** | Slow: 3-14 frames a second reach the screen. Most of the time is spent waiting for the GPU. |
+| **Memory** | Tight. iOS runs 110-160 processes; with other Android apps open, Android can close iOSoSD for memory. Close other apps first. |
+| **Games** | Not working. |
+| **Known problems** | The wallpaper flickers (its extension crashes and restarts). iOS stalls for a while when memory runs out. |
 
-Other fixes: `/proc` and config files are read without stdio (`kernel/rawfile.h`), which
-stopped boots hanging at the Apple logo when a forked child inherited a held stdio lock; the
-GPU path accepts the Adreno 610 (16-bit storage optional).
-
-### Status on the Galaxy A05s
-
-Measured on one phone (iOS 27.2.1, 24B156), not a promise for others:
-
-- Boots to the Home Screen with the GPU (Adreno 610), first boot about 5 minutes.
-- Safari opens web pages, including Google sign-in.
-- Slow: 3-14 frames a second reach the screen; the compositor spends most of each second
-  waiting for GPU completions.
-- Memory is tight: with Android's other apps open, Android's low-memory killer can close
-  iDroid. Close other apps first.
-- Known problems: the lock-screen wallpaper extension crashes and the wallpaper flickers;
-  iOS can stall for a while when swap fills.
-
-### Building
-
-Build as upstream does (see [Documentation](#documentation)). One difference: the tables of
-hot LSE/FP16 sites and the QuartzCore loop stand-ins are made from Apple's shared cache, so
-they are **not in this repository**. Without them the build succeeds and those sites trap
-to the emulation instead (slower, same results).
-
-### Limits
-
-- Emulating LSE with load/store-exclusive loops is not a full model of LSE (forward-progress
-  and ordering guarantees differ), so some guest code may behave differently than on Apple
-  hardware.
-- Only the Galaxy A05s has been tried.
-
-### ภาษาไทย (สรุป)
-
-iOSoSD คือโปรเจกต์ที่ต่อยอดจาก iDroid v0.7.1 ดัดแปลงให้รันบน Galaxy A05s (Snapdragon 680) ซึ่ง CPU ไม่มี
-LSE, RCpc, FP16 และ PAuth: ikernel จำลองคำสั่งเหล่านี้แทน เข้า Home Screen ได้ด้วย GPU
-และเปิดเว็บได้ แต่ยังช้า (3-14 fps) และแรมตึง ควรปิดแอปอื่นก่อนเปิด
-โปรเจกต์นี้ไม่ใช่ของทีม iDroid อย่าแจ้งปัญหาของ iOSoSD ไปที่ repo ต้นฉบับ
-
----
-
-# Upstream: iDroid
-
-> [!NOTE]
-> What follows describes iDroid on the phones it supports, not iOSoSD on the Snapdragon 680:
-> what works there (games, apps, speed) may not work here. For iOSoSD, see "Status on the
-> Galaxy A05s" above.
-
-iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
-on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
-emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's XNU kernel.
-
-> **Work in progress.** Expect rough edges and missing features. iDroid contains no Apple
-> software: the app downloads the firmware directly from Apple's servers onto your device.
-
-## What it can do
-
-- **Ordinary app, no flashing or root.** Your Android system and data stay untouched.
-  Switching away keeps iOS running in the background; force-stopping or uninstalling the app
-  shuts it down cleanly.
-- **Native speed.** iOS code runs directly on your phone's CPU with no instruction
-  translation. After initial setup, iOS boots to the Home Screen in under a minute.
-- **Hardware-accelerated graphics (up to 120 FPS).** On supported GPUs, Metal runs on your
-  phone's GPU via Vulkan at up to your screen's refresh rate; otherwise iOS falls back to
-  CPU rendering.
-- **Full-screen touch, gestures, keys, and sound.** Displays edge-to-edge around camera
-  cutouts, supports iOS edge swipes (Home, Control Center) and Android volume keys, and
-  plays iOS audio through your speaker.
-- **Internet access.** iOS apps share your Android device's outbound network connection,
-  while internal listening services stay confined to loopback.
-- **Install `.ipa` apps.** Share an `.ipa` file to iDroid or open it with *"Install in
-  iOS"* to install unencrypted builds onto the Home Screen. (App Store downloads are
-  encrypted and will not run.)
-
-## How it works
-
-Android phones and iPhones share the arm64 architecture, so iDroid replaces only the kernel:
-
-- **`ikernel` plays XNU.** Every system call iOS makes is intercepted via `seccomp` and
-  answered by `ikernel` (BSD calls, Mach IPC, IOKit, and more).
-- **Real processes.** Each iOS process runs as a Linux process inside the app's sandbox,
-  sharing kernel state through shared memory.
-- **Metal on your GPU.** On supported GPUs, Metal is translated to Vulkan through
-  [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and `metal2vulkan`, with CPU
-  rendering as fallback.
-- **Hardware described, not emulated.** The display, touch, volume keys, speaker, and motion
-  sensors (accelerometer, gyroscope, magnetometer, with device motion and which way up the
-  phone is held, so the screen turns with it) are exposed directly to iOS as its own devices.
-
-For technical details, see [docs/architecture.md](docs/architecture.md) and
-[gpu/README.md](gpu/README.md).
+Only this phone has been tried. Other Snapdragon 680 phones may behave differently.
 
 ## Requirements
 
-The in-app setup guide checks your device automatically. See
-[KNOWN-ISSUES.md](KNOWN-ISSUES.md) for current device and GPU compatibility.
-
-| Requirement | Details |
+| | |
 | --- | --- |
-| **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
-| **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
-| **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Optional. Vulkan hardware rendering needs Android 11 or later and a supported GPU. Otherwise iOS draws on the CPU. |
-| **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
+| **Processor** | arm64 (ARMv8.0 is enough: LSE, RCpc, FP16 and pointer authentication are not needed). Tried only on the Snapdragon 680. |
+| **Memory** | 6 GB RAM, the least that has been tried; it is tight. |
+| **Storage** | About 50 GB free for the firmware and iOS (iDroid's figure). |
+| **GPU** | Tried on the Adreno 610 with Mesa's Turnip Vulkan driver, Android 15. |
+| **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple during setup. It is Apple's software under Apple's license. |
 
-## Getting started
+## Building
 
-1. Download the latest `iDroid-*.apk` from
-   [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
-2. Follow the first-run setup guide:
-   - **Check device:** checks processor, kernel, memory, storage, and GPU.
-   - **Allow processes:** lifts Android's child-process ("phantom process") limit
-     (Developer options on Android 13+, ADB on Android 12) and allows background running.
-   - **Get firmware:** downloads the required firmware (~11 GB, resumable) from Apple's
-     servers, or lets you pick a local IPSW file already on your phone.
-   - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
-3. **Boot iOS.** The first boot takes a few minutes at the Apple logo, like setting up a
-   newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock).
+There is no ready-made APK: build it from source. The steps, tools and environment variables are
+iDroid's: see [docs/building.md](docs/building.md) and, for the GPU, [gpu/README.md](gpu/README.md).
 
-### Running in Docker
-
-You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
-(via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
-(on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
+In short, on a build machine with the Android SDK and NDK 29, Go, CMake and Ninja:
 
 ```sh
-docker run --rm -it \
-  --platform linux/arm64 \
-  --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 \
-  -v idroid-data:/data \
-  ghcr.io/tiann/idroid:latest
+scripts/gpu-sources.sh   # fetch the GPU sources and apply gpu/patches (includes the Adreno 610 patch)
+scripts/build-gpu.sh     # the GPU stack
+scripts/build.sh         # ikernel
+scripts/build-apk.sh     # the Android app -> build/apk/idroid.apk
 ```
 
-The image contains no Apple firmware: on first start, it downloads the required iOS
-firmware (~11 GB) from Apple's servers into the `idroid-data` volume and prepares the
-rootfs; subsequent runs reuse that volume. Once booted, open http://127.0.0.1:8080 for the
-interactive web viewer. See [Dockerfile](Dockerfile) and
-[docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
-components.
+Some parts iDroid builds need macOS and Xcode (the Metal bundle and the small programs that run
+inside iOS). [docs/building.md](docs/building.md) says which.
 
-### Troubleshooting & bug reports
+### What is not in this repository
 
-Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs for a bug
-report, long-press iDroid's icon → **Settings** → **Share logs** right after the problem
-(before reopening the app, as each boot overwrites the log) and attach the ZIP to a
-[bug report](https://github.com/tiann/iDroid/issues/new/choose).
+The tables of the busiest LSE and FP16 instruction sites, and the stand-ins for three QuartzCore
+loops, are made from Apple's code, so they are not published here. Without them the build still
+works and those instructions are emulated one by one instead: slower, same results.
 
-## Documentation
+## How it differs from iDroid
 
-Want to build iDroid from source, inspect how it works, or contribute?
-
-| Document | Contents |
+| Missing on the phone | What iOSoSD does |
 | --- | --- |
-| [docs/building.md](docs/building.md) | Building from source, deploying from a computer, and host-side firmware setup |
-| [docs/development.md](docs/development.md) | Running tests, `ikernel` options, remote panel/audio tools, and debugging |
-| [docs/architecture.md](docs/architecture.md) | System internals, Android app details, host links, and repository layout |
-| [gpu/README.md](gpu/README.md) | Hardware rendering, GPU build, tests, and frame-rate benchmarks |
-| [docs/gpu/README.md](docs/gpu/README.md) | GPU engineering notes and driver workarounds |
-| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Known issues, device requirements, and GPU support status |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Licensing rules, DCO sign-off, and clean-room policy |
+| **LSE atomics** | Emulated when they trap (`kernel/isa_compat.cpp`), and the busiest sites sent to load/store-exclusive routines (`kernel/lse_tramp.cpp`). |
+| **RCpc** | Emulated when they trap, then rewritten in place. |
+| **FP16 arithmetic** | Emulated in single or double precision (`kernel/isa_fp16.inc`, `kernel/fp16_tramp.cpp`). |
+| **Pointer authentication** | As in iDroid v0.7; besides, `fwprep` rewrites corecrypto and reseals its FIPS checksum, so its self-test passes. |
+| **GPU features** (Adreno 610) | 16-bit storage optional, no attachment feedback loop, a fallback for raster order groups (`gpu/patches/metal2vulkan/0043-*`). |
+| **Memory** (6 GB) | The code pages `ikernel` patches are shared between all iOS processes from one file instead of copied into each (about 1 GB saved for 100 processes), and more background services are off. |
+
+Also: files under `/proc` are read without stdio (`kernel/rawfile.h`), which stopped boots
+hanging at the Apple logo.
+
+### Limits
+
+- The emulated LSE instructions are not an exact copy of the real ones: their guarantees of
+  progress and ordering differ, and some code may behave differently than on an iPhone.
+- Emulation costs time: each instruction that is not sent to a stand-in routine is a trap.
+
+## ภาษาไทย
+
+iOSoSD คือ iDroid ที่ดัดแปลงให้รัน iOS 27 บนมือถือ Snapdragon 680 (ทดสอบกับ Galaxy A05s
+เครื่องเดียว) CPU รุ่นนี้ไม่มีคำสั่ง LSE, RCpc, FP16 และ PAuth ที่ iOS ใช้ ikernel จึงทำหน้าที่
+แทนคำสั่งเหล่านั้นเอง
+
+- **ทำได้:** บูตเข้า Home Screen ด้วย GPU, ใช้ Settings, เปิดเว็บใน Safari (รวมถึงล็อกอิน Google)
+- **ยังไม่ได้:** เล่นเกม
+- **ช้า:** ภาพขึ้นจอ 3-14 เฟรมต่อวินาที
+- **แรมตึง:** ควรปิดแอปอื่นก่อนเปิด
+- **ไม่มี APK สำเร็จรูป:** ต้อง build เอง
+
+โปรเจกต์นี้ไม่ใช่ของทีม iDroid อย่าแจ้งปัญหาของ iOSoSD ไปที่ repo ต้นฉบับ
 
 ## Legal
 
-iDroid is an independent project, not affiliated with or endorsed by Apple or Google.
-iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.
-
-This repository contains no firmware and no code of Apple's. `kernel/gen/` holds names of
-system calls and MIG routines taken from the tables in Apple's open-source XNU;
-`gpu/bundle/compat/` declares a few calls and records as those sources give them, and names
-one class of the firmware's IOGPU framework, for the link.
-
-The Android robot in the app's icon and boot picture is reproduced or modified from work
-created and shared by Google and used according to terms described in the
-[Creative Commons 3.0 Attribution License](https://creativecommons.org/licenses/by/3.0/).
-The apple is the project's own drawing.
+iOSoSD is not affiliated with or endorsed by Apple, Google, Samsung, Qualcomm, or the iDroid
+project. iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.
+This repository contains no firmware and no code of Apple's.
 
 ## License
 
-Copyright (C) 2026 the iDroid authors (each commit's author, in the git history).
+Based on iDroid, Copyright (C) 2026 the iDroid authors. iOSoSD's changes are by their commits'
+authors.
 
-iDroid is free software: you can redistribute it and/or modify it under the terms of the
-GNU General Public License as published by the Free Software Foundation, either version 3
-of the License, or (at your option) any later version ([LICENSE](LICENSE)). It is
-distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
-implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. Each source file
-names its license on its first line (`SPDX-License-Identifier`).
-
-As section 7(e) of the GPL allows, the license grants no rights under trademark law to the
-name "iDroid" or to the project's picture: a changed version takes a name and an icon of its
-own ([TRADEMARKS.md](TRADEMARKS.md)).
-
-Other people's work in the repository and in the app stays under its own license:
-
-- `gpu/patches/` holds changes to `reims-vgpu` and `metal2vulkan`, which are their authors'
-  under the GNU GPL (version 2 or later) or LGPL (version 3 or later); the patches, and
-  `gpu/bundle/compat/` that the bundle's build uses, carry those licenses
-  (`GPL-2.0-or-later OR LGPL-3.0-or-later`). The app carries the two built from their
-  sources at the commits `gpu/sources.lock` pins, with these patches.
-- `tools/fwprep/aea/` is blacktop's, under the MIT license
-  ([its LICENSE](tools/fwprep/aea/LICENSE)).
-
-Contributions are under the license of the files they change, signed off under the
-Developer Certificate of Origin: [CONTRIBUTING.md](CONTRIBUTING.md).
+This is free software under the GNU General Public License, version 3 or later
+([LICENSE](LICENSE)), with NO WARRANTY. Parts by others keep their own licenses: see the
+"License" section of [iDroid's README](https://github.com/tiann/iDroid#license). Under GPL
+section 7(e) the license gives no right to the name "iDroid" or its picture
+([TRADEMARKS.md](TRADEMARKS.md)).
