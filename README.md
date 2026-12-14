@@ -69,25 +69,17 @@ LSE, RCpc, FP16 และ PAuth: ikernel จำลองคำสั่งเห
 
 # Upstream: iDroid
 
+> [!NOTE]
+> What follows describes iDroid on the phones it supports, not iOSoSD on the Snapdragon 680:
+> what works there (games, apps, speed) may not work here. For iOSoSD, see "Status on the
+> Galaxy A05s" above.
+
 iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
 on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
 emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's XNU kernel.
 
 > **Work in progress.** Expect rough edges and missing features. iDroid contains no Apple
 > software: the app downloads the firmware directly from Apple's servers onto your device.
-
-## Demo
-
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">
-    <img src="https://img.youtube.com/vi/Af5EwiU-crM/maxresdefault.jpg" alt="iOS 27.2 running on Android in an ordinary app" width="600">
-  </a>
-</p>
-
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Watch on YouTube Shorts: iOS 27.2 running on Android in an ordinary app</a>
-  · Interactive preview at <a href="https://idroid.run/">idroid.run</a>
-</p>
 
 ## What it can do
 
