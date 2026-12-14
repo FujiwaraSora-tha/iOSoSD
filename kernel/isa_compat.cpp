@@ -7,6 +7,7 @@
 #include <sys/random.h>
 #include <sys/uio.h>
 #include <time.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <array>
@@ -17,6 +18,7 @@
 #include <new>
 #include <initializer_list>
 
+#include "loader.h"
 #include "lock.h"
 #include "log.h"
 #include "plain_forms.h"
@@ -493,6 +495,21 @@ void hot(uint64_t pc, unsigned kind, uint32_t insn) {
   }
 }
 
+// A site that trapped this often in the 10 s just counted is kept in the device's learned
+// sites (loader::g_sites_path), for the next exec to send to a trampoline. Appended with one
+// write(2), whole lines, by any process: the reader drops repeats and lines it cannot use.
+constexpr uint64_t kLearnTraps = 200;
+void learn(uint64_t pc, uint64_t n, uint32_t insn) {
+  const unsigned kind = static_cast<unsigned>(n >> 56) & 3;
+  if ((kind != 0 && kind != 2) || (n & ((1ull << 56) - 1)) < kLearnTraps || !loader::g_sites_path[0]) return;
+  char line[64];
+  const int len = snprintf(line, sizeof line, "%u %llx %08x\n", kind, static_cast<unsigned long long>(pc), insn);
+  const int fd = open(loader::g_sites_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  if (write(fd, line, static_cast<size_t>(len)) != len) {}
+  close(fd);
+}
+
 void report_hot(uint64_t now) {
   uint64_t due = __atomic_load_n(&g_next_hot_ns, __ATOMIC_RELAXED);
   if (now < due || !__atomic_compare_exchange_n(&g_next_hot_ns, &due, now + 10000000000ull, false,
@@ -506,6 +523,7 @@ void report_hot(uint64_t now) {
     const uint64_t pc = __atomic_exchange_n(&e.pc, 0, __ATOMIC_RELAXED);
     const uint64_t n = __atomic_exchange_n(&e.n, 0, __ATOMIC_RELAXED);
     if (!pc || !due || pid != self) continue;
+    learn(pc, n, insn);
     int at = 12;
     while (at > 0 && (top[at - 1].n & ((1ull << 56) - 1)) < (n & ((1ull << 56) - 1))) --at;
     if (at == 12) continue;

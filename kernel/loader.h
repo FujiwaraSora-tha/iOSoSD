@@ -26,6 +26,11 @@ extern uint32_t g_qc_loops;
 extern bool g_no_fp16_sites;
 // --lse-sites LO HI (hex): only the hot LSE sites from LO up to HI get trampolines.
 extern uint64_t g_lse_lo, g_lse_hi;
+// The sites this device learned (host path, beside the cache; empty until the cache is
+// mapped): isa_compat appends the LSE and FP16 instructions that trap often, a line
+// "kind pc insn" each (kind 0 LSE, 2 FP16), and the next exec sends them to trampolines.
+// Made on the device from its own cache, so a public build needs no table of Apple's.
+extern char g_sites_path[512];
 extern uint32_t g_platform;  // LC_BUILD_VERSION platform: 1 macOS, 2 iOS
 inline bool is_macos() { return g_platform == 1; }
 

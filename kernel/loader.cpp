@@ -17,6 +17,7 @@
 #include <alloca.h>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <utility>
 #include <vector>
 
@@ -37,6 +38,7 @@ namespace idroid::loader {
 uint32_t g_qc_loops = ~0u;
 bool g_no_fp16_sites = false;
 uint64_t g_lse_lo = 0, g_lse_hi = ~0ull;
+char g_sites_path[512];
 
 SharedCache g_cache;
 uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from LC_BUILD_VERSION
@@ -502,6 +504,19 @@ bool map_patched_pages(const char* dir, const std::vector<uint64_t>& pages, cons
     if (!vm::write_code(pages[i], bytes + i * vm::kPage, vm::kPage))
       fatal("fast-svc patch page %#llx: %s", (unsigned long long)pages[i], strerror(errno));
   ILOG(kLoad, "patched cache pages: %zu shared from %s", done, path);
+  // While the device learns its sites the pages change, and with them the file's name: other
+  // files older than two minutes go (a process that maps one keeps it while it runs).
+  if (DIR* d = opendir(dir)) {
+    const char* mine = strrchr(path, '/') + 1;
+    while (dirent* e = readdir(d)) {
+      if (strncmp(e->d_name, ".idroid-patched-", 16) != 0 || strcmp(e->d_name, mine) == 0) continue;
+      char old[path::kMax];
+      snprintf(old, sizeof old, "%s/%s", dir, e->d_name);
+      struct stat os;
+      if (stat(old, &os) == 0 && time(nullptr) - os.st_mtime > 120) unlink(old);
+    }
+    closedir(d);
+  }
   return true;
 }
 
@@ -587,34 +602,100 @@ void patch_hot_sites(std::vector<std::pair<uint64_t, uint32_t>>& word_patches, c
   ILOG(kLoad, "%s trampolines: %zu of %zu hot sites (%zu left trapping)", what, done, nsites, stale);
 }
 
+// The sites this device learned (g_sites_path, isa_compat::learn), of one kind (0 LSE, 2 FP16),
+// with those of a built-in table where the build has one, in address order without repeats. A
+// file grown mostly of repeats is written again without them (whole, then renamed).
+std::vector<HotSite> hot_sites(unsigned kind, const HotSite* table, size_t ntable) {
+  std::vector<HotSite> sites(table, table + ntable);
+  if (g_sites_path[0]) {
+    const int fd = open(g_sites_path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (64 << 20)) {
+      std::vector<char> text(static_cast<size_t>(st.st_size) + 1);
+      const ssize_t got = pread(fd, text.data(), static_cast<size_t>(st.st_size), 0);
+      text[got > 0 ? static_cast<size_t>(got) : 0] = 0;
+      std::vector<std::pair<unsigned, HotSite>> all;
+      size_t lines = 0;
+      for (char* line = text.data(); *line;) {
+        char* next = strchr(line, '\n');
+        if (!next) break;  // a line still being written
+        *next = 0;
+        unsigned k;
+        unsigned long long pc;
+        unsigned insn;
+        if (sscanf(line, "%u %llx %x", &k, &pc, &insn) == 3 && (k == 0 || k == 2) && pc && !(pc & 3)) {
+          all.push_back({k, {pc, insn}});
+          if (k == kind) sites.push_back({pc, insn});
+        }
+        ++lines;
+        line = next + 1;
+      }
+      std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) {
+        return x.second.pc != y.second.pc ? x.second.pc < y.second.pc : x.first < y.first;
+      });
+      all.erase(std::unique(all.begin(), all.end(), [](const auto& x, const auto& y) {
+        return x.first == y.first && x.second.pc == y.second.pc;
+      }), all.end());
+      if (lines > 2 * all.size() + 256) {
+        char tmp[sizeof g_sites_path + 16];
+        snprintf(tmp, sizeof tmp, "%s.%d", g_sites_path, static_cast<int>(getpid()));
+        const int w = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        bool ok = w >= 0;
+        for (size_t i = 0; ok && i < all.size(); ++i) {
+          char line[64];
+          const int len = snprintf(line, sizeof line, "%u %llx %08x\n", all[i].first,
+                                   static_cast<unsigned long long>(all[i].second.pc), all[i].second.insn);
+          ok = write(w, line, static_cast<size_t>(len)) == len;
+        }
+        if (w >= 0) close(w);
+        if (!ok || rename(tmp, g_sites_path) != 0) unlink(tmp);
+      }
+    }
+    if (fd >= 0) close(fd);
+  }
+  // Only the cache's: a learned site of an app's own image is at no fixed address.
+  sites.erase(std::remove_if(sites.begin(), sites.end(), [](const HotSite& h) {
+    for (int r = 0; r < g_nro_ranges; ++r)
+      if (h.pc >= g_ro_ranges[r].lo && h.pc + 4 <= g_ro_ranges[r].hi) return false;
+    return true;
+  }), sites.end());
+  std::sort(sites.begin(), sites.end(), [](const HotSite& x, const HotSite& y) { return x.pc < y.pc; });
+  sites.erase(std::unique(sites.begin(), sites.end(), [](const HotSite& x, const HotSite& y) { return x.pc == y.pc; }),
+              sites.end());
+  return sites;
+}
+
+// The busiest LSE instructions of the cache, each to a load/store-exclusive trampoline.
 void patch_shared_cache_hot_lse(std::vector<std::pair<uint64_t, uint32_t>>& word_patches) {
-#if __has_include("lse_hot_sites.inc")
   if (getauxval(AT_HWCAP) & HWCAP_ATOMICS) return;
-  static const HotSite kSites[] = {
+#if __has_include("lse_hot_sites.inc")
+  static const HotSite kTable[] = {
 #include "lse_hot_sites.inc"
   };
-  size_t b = 0, e = sizeof kSites / sizeof kSites[0];
-  while (b < e && kSites[b].pc < g_lse_lo) ++b;
-  while (e > b && kSites[e - 1].pc >= g_lse_hi) --e;
-  patch_hot_sites(word_patches, kSites + b, e - b, lse_tramp::emit, lse_tramp::kMaxWords, "lse");
+  std::vector<HotSite> sites = hot_sites(0, kTable, sizeof kTable / sizeof kTable[0]);
 #else
-  (void)word_patches;  // the table is made from Apple's cache: kept out of the public tree
+  std::vector<HotSite> sites = hot_sites(0, nullptr, 0);
 #endif
+  size_t b = 0, e = sites.size();
+  while (b < e && sites[b].pc < g_lse_lo) ++b;
+  while (e > b && sites[e - 1].pc >= g_lse_hi) --e;
+  if (e > b) patch_hot_sites(word_patches, sites.data() + b, e - b, lse_tramp::emit, lse_tramp::kMaxWords, "lse");
 }
 
 // The busiest FP16 instructions of the cache (CoreGraphics' and RenderBox's pixel loops
 // among them), each through a trampoline in single or double precision (fp16_tramp.h).
 void patch_shared_cache_hot_fp16(std::vector<std::pair<uint64_t, uint32_t>>& word_patches) {
-#if __has_include("fp16_hot_sites.inc")
   if ((getauxval(AT_HWCAP) & HWCAP_FPHP) || g_no_fp16_sites) return;
-  static const HotSite kSites[] = {
+#if __has_include("fp16_hot_sites.inc")
+  static const HotSite kTable[] = {
 #include "fp16_hot_sites.inc"
   };
-  patch_hot_sites(word_patches, kSites, sizeof kSites / sizeof kSites[0], fp16_tramp::emit, fp16_tramp::kMaxWords,
-                  "fp16");
+  std::vector<HotSite> sites = hot_sites(2, kTable, sizeof kTable / sizeof kTable[0]);
 #else
-  (void)word_patches;  // the table is made from Apple's cache: kept out of the public tree
+  std::vector<HotSite> sites = hot_sites(2, nullptr, 0);
 #endif
+  if (!sites.empty())
+    patch_hot_sites(word_patches, sites.data(), sites.size(), fp16_tramp::emit, fp16_tramp::kMaxWords, "fp16");
 }
 
 #ifdef IDROID_QC_LOOPS
@@ -861,6 +942,7 @@ void map_shared_cache(const char* guest_dir) {
     else if (!identity::mac()) restore_replaced_words(host);
   }
   if (identity::phone()) set_counter_rate();
+  snprintf(g_sites_path, sizeof g_sites_path, "%s/.idroid-sites", host);
   patch_shared_cache_fast_svc(host);
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
