@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstdint>
@@ -28,6 +29,7 @@ namespace idroid::isa_compat {
 namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3, g_lse, g_rcpc2, g_fp16;
+std::atomic<bool> g_cntpct{false};
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -119,6 +121,13 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
   return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
 }
 
+// PACGA Xd, Xn, Xm|SP.
+bool generic_pac(mcontext_t& m, unsigned rm, unsigned rn, unsigned rd) {
+  if (rd != 31) m.regs[rd] = generic_code(rn == 31 ? 0 : m.regs[rn], rm == 31 ? m.sp : m.regs[rm]);
+  m.pc += 4;
+  return true;
+}
+
 // ---- traps replaced by plain instructions ----
 //
 // Each instruction the processor lacks costs a signal and its return, some microseconds, every
@@ -130,12 +139,15 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
 plain_forms::CodeRanges g_ranges;
 Lock g_ranges_lock;
 
-plain_forms::Lacks lacks() { return {g_address_pac, g_rcpc}; }
+plain_forms::Lacks lacks() {
+  return {g_address_pac, g_rcpc, g_cntpct.load(std::memory_order_relaxed)};
+}
 
 // The trap at pc: true when its page has been rewritten and the instruction is to run again.
 bool rewrite_page(uint64_t pc) {
   static uint32_t words[vm::kPage / 4];  // (under the lock)
-  if (!g_address_pac && !g_rcpc) return false;
+  const auto l = lacks();
+  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
   Hold hold(g_ranges_lock);
   if (!g_ranges.contains(pc)) return false;
   const uint64_t page = vm::round_down(pc), page_end = page + vm::kPage;
@@ -150,7 +162,7 @@ bool rewrite_page(uint64_t pc) {
     memcpy(words, reinterpret_cast<const void*>(lo), count * 4);
     bool changed = false;
     for (size_t k = 0; k < count; ++k)
-      if (const uint32_t p = plain_forms::plain_form(words[k], lacks())) words[k] = p, changed = true;
+      if (const uint32_t p = plain_forms::plain_form(words[k], l)) words[k] = p, changed = true;
     if (!changed) continue;
     if (!vm::write_code(lo, words, count * 4)) continue;
     if (pc >= lo && pc < hi) done = true;
@@ -160,7 +172,8 @@ bool rewrite_page(uint64_t pc) {
 
 // The trap at pc was taken before another thread rewrote its page: the word is plain by now.
 bool rewritten_meanwhile(uint64_t pc) {
-  if (!g_address_pac && !g_rcpc) return false;
+  const auto l = lacks();
+  if (!l.address_pac && !l.rcpc && !l.cntpct) return false;
   Hold hold(g_ranges_lock);
   return g_ranges.contains(pc) && plain_forms::is_plain(*reinterpret_cast<const uint32_t*>(pc));
 }
@@ -582,7 +595,8 @@ void init() {
   g_lse = !(hwcap & HWCAP_ATOMICS);
   g_rcpc2 = !(hwcap & HWCAP_ILRCPC);
   g_fp16 = !(hwcap & HWCAP_FPHP);
-  if (g_generic_pac && getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
+  // (also where the processor has PACGA: the shared cache may ask for it all the same, see emulate())
+  if (getrandom(g_generic_key.data(), sizeof g_generic_key, 0) != sizeof g_generic_key)
     fatal("cannot initialize software PACGA key");
   if (g_jscvt || g_address_pac || g_generic_pac || g_rcpc || g_sha3 || g_lse || g_rcpc2 || g_fp16)
     ILOG(kLoad, "software ARM64 instructions:%s%s%s%s%s%s%s%s", g_jscvt ? " JSCVT" : "",
@@ -607,20 +621,17 @@ static uint64_t host_frequency() {
 }
 
 void note_image(uint64_t header, uint64_t len) {
-  if (!g_address_pac && !g_rcpc) return;
   Hold hold(g_ranges_lock);
   g_ranges.forget(header, header + len);
   plain_forms::each_code_section(header, len, [](uint64_t lo, uint64_t hi) { g_ranges.add(lo, hi); });
 }
 
 void note_copy(uint64_t src, uint64_t dst, uint64_t len) {
-  if (!g_address_pac && !g_rcpc) return;
   Hold hold(g_ranges_lock);
   g_ranges.copy(src, dst, len);
 }
 
 void forget(uint64_t addr, uint64_t len) {
-  if (!g_address_pac && !g_rcpc) return;
   Hold hold(g_ranges_lock);
   g_ranges.forget(addr, addr + len);
 }
@@ -638,6 +649,10 @@ bool emulate(ucontext_t* uc) {
   memcpy(&insn, reinterpret_cast<void*>(m.pc), sizeof insn);
   // Before the feature flags: a host that has all of JSCVT, PAuth and RCpc still traps these.
   const uint32_t op = insn & 0xffffffe0u;
+  if (op == 0xd53be020u) {  // mrs xN, CNTPCT_EL0
+    g_cntpct.store(true, std::memory_order_relaxed);
+    if (rewrite_page(m.pc)) return true;
+  }
   if (op == 0xd53be000u ||  // mrs xN, CNTFRQ_EL0
       op == 0xd53be020u ||  // mrs xN, CNTPCT_EL0
       op == 0xd53be040u) {  // mrs xN, CNTVCT_EL0
@@ -646,6 +661,10 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
+  // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
+  // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
+  if ((insn & 0xffff8000u) == 0x8000u && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint)
+    return generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
   if (!g_jscvt && !g_address_pac && !g_generic_pac && !g_rcpc && !g_sha3 && !g_lse && !g_rcpc2 && !g_fp16)
     return false;
   if (plain_forms::plain_form(insn, lacks()) && rewrite_page(m.pc)) return true;
