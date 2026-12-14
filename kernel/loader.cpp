@@ -602,6 +602,38 @@ void patch_hot_sites(std::vector<std::pair<uint64_t, uint32_t>>& word_patches, c
   ILOG(kLoad, "%s trampolines: %zu of %zu hot sites (%zu left trapping)", what, done, nsites, stale);
 }
 
+// The __TEXT segment [*lo, *hi) of the cache's image at `path`; left alone where the cache
+// has no such image.
+void image_text(const char* path, uint64_t* lo, uint64_t* hi) {
+  const uint64_t base = g_cache.base;
+  if (!base) return;
+  uint32_t images[2];  // imagesOffset, imagesCount
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return;
+  for (uint32_t idx = 0; idx < images[1]; ++idx) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
+    if (strcmp(reinterpret_cast<const char*>(base + info.path_offset), path) != 0) continue;
+    uint32_t ncmds;
+    memcpy(&ncmds, reinterpret_cast<const void*>(info.address + 16), 4);
+    uint64_t at = info.address + 32;  // mach_header_64
+    for (uint32_t i = 0; i < ncmds && i < 256; ++i) {
+      uint32_t cmd[2];  // cmd, cmdsize
+      memcpy(cmd, reinterpret_cast<const void*>(at), sizeof cmd);
+      if (cmd[0] == 0x19 && strncmp(reinterpret_cast<const char*>(at + 8), "__TEXT", 16) == 0) {  // LC_SEGMENT_64
+        memcpy(lo, reinterpret_cast<const void*>(at + 24), 8);
+        uint64_t size;
+        memcpy(&size, reinterpret_cast<const void*>(at + 32), 8);
+        *hi = *lo + size;
+        return;
+      }
+      if (cmd[1] < 8) return;
+      at += cmd[1];
+    }
+    return;
+  }
+}
+
 // The sites this device learned (g_sites_path, isa_compat::learn), of one kind (0 LSE, 2 FP16),
 // with those of a built-in table where the build has one, in address order without repeats. A
 // file grown mostly of repeats is written again without them (whole, then renamed).
@@ -653,8 +685,13 @@ std::vector<HotSite> hot_sites(unsigned kind, const HotSite* table, size_t ntabl
     }
     if (fd >= 0) close(fd);
   }
-  // Only the cache's: a learned site of an app's own image is at no fixed address.
-  sites.erase(std::remove_if(sites.begin(), sites.end(), [](const HotSite& h) {
+  // Only the cache's: a learned site of an app's own image is at no fixed address. Never
+  // corecrypto's code: its FIPS self-test checks an HMAC of its __TEXT, and a changed word
+  // fails it, and launchd restarts iOS, again and again.
+  uint64_t keep_lo = 0, keep_hi = 0;
+  image_text("/usr/lib/system/libcorecrypto.dylib", &keep_lo, &keep_hi);
+  sites.erase(std::remove_if(sites.begin(), sites.end(), [&](const HotSite& h) {
+    if (h.pc >= keep_lo && h.pc < keep_hi) return true;
     for (int r = 0; r < g_nro_ranges; ++r)
       if (h.pc >= g_ro_ranges[r].lo && h.pc + 4 <= g_ro_ranges[r].hi) return false;
     return true;
