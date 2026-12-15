@@ -792,3 +792,85 @@ func TestRefreshSoftPacga(t *testing.T) {
 		t.Errorf("done again though stamped: %#08x", got)
 	}
 }
+
+func TestRefreshNoLse2(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/no-lse2.version")
+	if err := refreshNoLse2(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stamp); !os.IsNotExist(err) {
+		t.Fatalf("stamped without a cache: %v", err)
+	}
+	put := func(b []byte, off int, v uint32) { binary.LittleEndian.PutUint32(b[off:], v) }
+	// objc_msgSend's probe: LDP, CMP, B.NE to a CBZ X9, then the EOR the check replaces.
+	const probe = 0x1000 + 12
+	b, m := pauthImage(objcImages[0])
+	// __text grows to hold the probe.
+	text := bytes.Index(b, []byte("__text\x00"))
+	binary.LittleEndian.PutUint64(b[text+40:], 0x40)
+	copy(b, "dyld_v1  arm64e")
+	put(b, 0x10, 0x200)
+	put(b, 0x14, 1)
+	binary.LittleEndian.PutUint64(b[0x200:], m.addr)
+	binary.LittleEndian.PutUint64(b[0x208:], m.size)
+	binary.LittleEndian.PutUint64(b[0x210:], m.foff)
+	put(b, 0x218, 5)
+	put(b, 0x21C, 5)
+	at := int(m.foff) + probe
+	put(b, at-12, bucketLoad)
+	put(b, at-8, bucketCompare)
+	put(b, at-4, branchNE|uint32(2)<<5) // to at+4
+	put(b, at, bucketSign)
+	put(b, at+4, cbzX9|uint32(4)<<5)
+	put(b, 0x1C0, 0x300)
+	put(b, 0x1C4, 1)
+	binary.LittleEndian.PutUint64(b[0x300:], m.addr)
+	put(b, 0x318, 0x400)
+	copy(b[0x400:], objcImages[0]+"\x00")
+	want := emptySlotCheck(b, uint64(at), m.foff, m.foff+m.size)
+	if want == 0 {
+		t.Fatal("the fixture is no probe emptySlotCheck knows")
+	}
+	main := filepath.Join(dir, "dyld_shared_cache_arm64e")
+	if err := os.WriteFile(main, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	word := func() uint32 {
+		c, err := os.ReadFile(main)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return binary.LittleEndian.Uint32(c[at:])
+	}
+	// A host with LSE2 leaves it.
+	if err := refreshNoLse2(root, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := word(); got != bucketSign {
+		t.Fatalf("changed on a host with LSE2: %#08x", got)
+	}
+	if err := refreshNoLse2(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := word(); got != want {
+		t.Fatalf("probe is %#08x, want %#08x", got, want)
+	}
+	if s, err := os.ReadFile(stamp); err != nil || string(s) != noLse2Version {
+		t.Fatalf("stamp %q, %v", s, err)
+	}
+	// Stamped: not read again.
+	if err := os.WriteFile(main, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshNoLse2(root, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := word(); got != bucketSign {
+		t.Fatalf("done again though stamped: %#08x", got)
+	}
+}

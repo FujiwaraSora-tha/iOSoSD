@@ -1274,7 +1274,19 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	}
 	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
 		describeCores(codes))
-	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+	if err := rewriteListed(dir, pacgaImages, Options{SoftPacga: true}); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(stamp, []byte(softPacgaVersion))
+}
+
+// rewriteListed applies o's rewrites to the named images of the cache in dir, in place: only
+// their instruction sections, which the main file's image table places.
+func rewriteListed(dir string, images []string, o Options) error {
+	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), images)
 	if err != nil {
 		return err
 	}
@@ -1297,7 +1309,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 			for _, m := range plain {
 				for _, a := range at {
 					if m.initp&4 != 0 && a >= m.addr && a+32 <= m.addr+m.size {
-						rewriteImage(b, m, m.foff+a-m.addr, Options{SoftPacga: true})
+						rewriteImage(b, m, m.foff+a-m.addr, o)
 					}
 				}
 			}
@@ -1306,10 +1318,52 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 			return fmt.Errorf("%s: %w", filepath.Base(p), err)
 		}
 	}
+	return nil
+}
+
+// cacheDir is the directory of root's shared cache, or "" where there is none yet.
+func cacheDir(root string) string {
+	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+		"System/Library/Caches/com.apple.dyld"} {
+		d := filepath.Join(root, rel)
+		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
+			return d
+		}
+	}
+	return ""
+}
+
+// iOSoSD: a cache prepared before fwprep knew of LSE2 (iDroid v0.8, #1539) has objc_msgSend read
+// its method cache's entries without the check for one read in halves. On a host without LSE2 it
+// is added before a boot (`fwprep job`), so that an installed system has it without being
+// installed again. emptySlotCheck matches only the unchecked sequence, so a cache that has the
+// check already is left as it is; the stamp spares the next boots the reading.
+const noLse2Version = "2\n" // 1 looked in libobjc alone, which has none
+
+// The images with a copy of objc_msgSend: iOS 27 keeps them in libobjcMsgSend (all four of
+// iOS 27.2.1's), apart from libobjc itself.
+var objcImages = []string{"/usr/lib/objc/libobjcMsgSend.dylib", "/usr/lib/libobjc.A.dylib"}
+
+func refreshNoLse2(root string, noLse2 bool) error {
+	if !noLse2 || isMac(root) {
+		return nil
+	}
+	dir := cacheDir(root)
+	if dir == "" {
+		return nil // no cache yet: an install prepares it so
+	}
+	stamp := filepath.Join(root, "System/Library/Caches/idroid/no-lse2.version")
+	if b, err := os.ReadFile(stamp); err == nil && string(b) == noLse2Version {
+		return nil
+	}
+	fmt.Println("this processor has no LSE2: objc_msgSend checks for a method cache entry read in halves")
+	if err := rewriteListed(dir, objcImages, Options{NoLse2: true}); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err
 	}
-	return writeFileAtomic(stamp, []byte(softPacgaVersion))
+	return writeFileAtomic(stamp, []byte(noLse2Version))
 }
 
 // imageAddresses looks the named images up in the image table of a cache's main file
