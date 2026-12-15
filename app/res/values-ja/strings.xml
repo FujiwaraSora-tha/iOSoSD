@@ -241,7 +241,6 @@
     <string name="licenses_gpl">GNU 一般公衆利用許諾書</string>
     <string name="licenses_notices">各コンポーネントの権利表記</string>
     <string name="licenses_components">サードパーティ製コンポーネント</string>
-    <string name="licenses_robot">Android ロボット（Google）</string>
     <string name="licenses_missing">このビルドには %1$s が含まれていません。</string>
 
     <!-- New versions (UpdateCheck). -->
