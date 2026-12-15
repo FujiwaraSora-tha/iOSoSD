@@ -1,3 +1,4 @@
+
 <h1 align="center">iOSoSD</h1>
 
 <p align="center">
@@ -6,6 +7,8 @@
 </p>
 
 > [!IMPORTANT]
+> **Notice:** This repository will be permanently archived at the end of December.
+>
 > iOSoSD is an experiment for one phone, not a finished product. It is a fork of iDroid and
 > is not made, endorsed or supported by the iDroid authors: please do not report its problems
 > to them. "iDroid" and its picture belong to that project ([TRADEMARKS.md](TRADEMARKS.md)).
@@ -29,10 +32,10 @@ Android 15, 6 GB RAM), with iOS 27.2.1 (24B156) for iPhone 14.
 | | |
 | --- | --- |
 | **Boots** | To the Home Screen, with the GPU. The first boot takes about 5 minutes. |
-| **Works** | Home Screen, Settings, Safari (web pages, including Google sign-in). |
+| **Works** | Home Screen, Settings, Safari (web pages, including Google sign-in), and games (if supported/playable). |
 | **Speed** | Slow: 3-14 frames a second reach the screen. Most of the time is spent waiting for the GPU. |
 | **Memory** | Tight. iOS runs 110-160 processes; with other Android apps open, Android can close iOSoSD for memory. Close other apps first. |
-| **Games** | Not working. |
+| **Games** | Playable, depending on the game's compatibility and hardware limits. |
 | **Known problems** | The wallpaper flickers (its extension crashes and restarts). iOS stalls for a while when memory runs out. |
 
 Only this phone has been tried. Other Snapdragon 680 phones may behave differently.
@@ -59,10 +62,11 @@ scripts/gpu-sources.sh   # fetch the GPU sources and apply gpu/patches (includes
 scripts/build-gpu.sh     # the GPU stack
 scripts/build.sh         # ikernel
 scripts/build-apk.sh     # the Android app -> build/apk/idroid.apk
+
 ```
 
 Some parts iDroid builds need macOS and Xcode (the Metal bundle and the small programs that run
-inside iOS). [docs/building.md](docs/building.md) says which.
+inside iOS). [docs/building.md](https://www.google.com/search?q=docs/building.md) says which.
 
 ### What is not in this repository
 
@@ -86,21 +90,23 @@ hanging at the Apple logo.
 
 ### Limits
 
-- The emulated LSE instructions are not an exact copy of the real ones: their guarantees of
-  progress and ordering differ, and some code may behave differently than on an iPhone.
-- Emulation costs time: each instruction that is not sent to a stand-in routine is a trap.
+* The emulated LSE instructions are not an exact copy of the real ones: their guarantees of
+progress and ordering differ, and some code may behave differently than on an iPhone.
+* Emulation costs time: each instruction that is not sent to a stand-in routine is a trap.
 
 ## ภาษาไทย
+
+> [!IMPORTANT]
+> **ประกาศสำคัญ:** ปลายธันวาคมนี้ repo นี้จะถูกเก็บถาวร (Archive)
 
 iOSoSD คือ iDroid ที่ดัดแปลงให้รัน iOS 27 บนมือถือ Snapdragon 680 (ทดสอบกับ Galaxy A05s
 เครื่องเดียว) CPU รุ่นนี้ไม่มีคำสั่ง LSE, RCpc, FP16 และ PAuth ที่ iOS ใช้ ikernel จึงทำหน้าที่
 แทนคำสั่งเหล่านั้นเอง
 
-- **ทำได้:** บูตเข้า Home Screen ด้วย GPU, ใช้ Settings, เปิดเว็บใน Safari (รวมถึงล็อกอิน Google)
-- **ยังไม่ได้:** เล่นเกม
-- **ช้า:** ภาพขึ้นจอ 3-14 เฟรมต่อวินาที
-- **แรมตึง:** ควรปิดแอปอื่นก่อนเปิด
-- **ไม่มี APK สำเร็จรูป:** ต้อง build เอง
+* **ทำได้:** บูตเข้า Home Screen ด้วย GPU, ใช้ Settings, เปิดเว็บใน Safari (รวมถึงล็อกอิน Google) และสามารถเล่นเกมได้ (หากเกมนั้นรองรับและเล่นได้)
+* **ช้า:** ภาพขึ้นจอ 3-14 เฟรมต่อวินาที
+* **แรมตึง:** ควรปิดแอปอื่นก่อนเปิด
+* **ไม่มี APK สำเร็จรูป:** ต้อง build เอง
 
 โปรเจกต์นี้ไม่ใช่ของทีม iDroid อย่าแจ้งปัญหาของ iOSoSD ไปที่ repo ต้นฉบับ
 
@@ -116,7 +122,11 @@ Based on iDroid, Copyright (C) 2026 the iDroid authors. iOSoSD's changes are by 
 authors.
 
 This is free software under the GNU General Public License, version 3 or later
-([LICENSE](LICENSE)), with NO WARRANTY. Parts by others keep their own licenses: see the
+([LICENSE](https://www.google.com/search?q=LICENSE)), with NO WARRANTY. Parts by others keep their own licenses: see the
 "License" section of [iDroid's README](https://github.com/tiann/iDroid#license). Under GPL
 section 7(e) the license gives no right to the name "iDroid" or its picture
 ([TRADEMARKS.md](TRADEMARKS.md)).
+
+```
+
+```
