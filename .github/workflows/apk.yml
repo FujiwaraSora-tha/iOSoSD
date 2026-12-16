@@ -58,6 +58,9 @@ env:
   RVG_COMMITTED_METALLIBS: 1
   NDK_VERSION: 29.0.14206865
   XCODE_VERSION: "27.2"
+  # iOSoSD: the iDroid release this tree is merged from. Where the iOS parts' sources are still
+  # that release's, they are taken from its APK, with no Mac (ios-kept).
+  IDROID_BASE: v0.9
 
 jobs:
   ios-kept:
@@ -83,9 +86,8 @@ jobs:
       # that release's, so that they are the parts a Mac would build here.
       - name: iOS parts from an iDroid release
         id: fromapk
-        if: inputs.ios_parts_from != ''
         env:
-          TAG: ${{ inputs.ios_parts_from }}
+          TAG: ${{ inputs.ios_parts_from || env.IDROID_BASE }}
         run: |
           [[ "$TAG" =~ ^v[0-9][0-9.]*$ ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
           git fetch -q --depth=1 https://github.com/tiann/iDroid.git "refs/tags/$TAG:refs/tags/upstream-$TAG"
@@ -93,13 +95,14 @@ jobs:
             scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
-            || { echo "::error::the iOS parts' sources differ from iDroid $TAG's: they need a Mac"; exit 1; }
+            || { echo "::notice::the iOS parts' sources differ from iDroid $TAG's: built on a Mac"; exit 0; }
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/idroid.apk" \
             "https://github.com/tiann/iDroid/releases/download/$TAG/iDroid-$TAG.apk"
           sha256sum "$RUNNER_TEMP/idroid.apk"
           scripts/ios-parts-from-apk.sh "$RUNNER_TEMP/idroid.apk"
+          echo "taken=true" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/save@v6
-        if: steps.fromapk.outcome == 'success'
+        if: steps.fromapk.outputs.taken == 'true'
         with:
           path: build/ios
           key: ${{ steps.key.outputs.key }}
