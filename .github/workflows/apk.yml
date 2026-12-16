@@ -34,6 +34,11 @@ on:
   pull_request:
     paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/workflows/docker.yml', '.github/workflows/cache-prune.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
+    inputs:
+      ios_parts_from:
+        description: "No Mac: take the iOS parts from this iDroid release's APK (e.g. v0.9); only where their sources are that release's"
+        required: false
+        default: ''
 
 # A pull request's newer push ends its older run. A run on main or a tag goes to its end: it is
 # the one whose kept builds (the caches below) every pull request reads, and ended early it keeps
@@ -73,6 +78,31 @@ jobs:
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # iOSoSD: where no Mac runner is to be had, the parts come out of an iDroid release's APK,
+      # kept under this key as a Mac's would be: only where every source the key is made of is
+      # that release's, so that they are the parts a Mac would build here.
+      - name: iOS parts from an iDroid release
+        id: fromapk
+        if: inputs.ios_parts_from != ''
+        env:
+          TAG: ${{ inputs.ios_parts_from }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9][0-9.]*$ ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
+          git fetch -q --depth=1 https://github.com/tiann/iDroid.git "refs/tags/$TAG:refs/tags/upstream-$TAG"
+          git diff --quiet "upstream-$TAG" HEAD -- guest site/idroid-logo.svg scripts/build-camera.sh \
+            scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
+            scripts/build-location.sh \
+            scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
+            || { echo "::error::the iOS parts' sources differ from iDroid $TAG's: they need a Mac"; exit 1; }
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/idroid.apk" \
+            "https://github.com/tiann/iDroid/releases/download/$TAG/iDroid-$TAG.apk"
+          sha256sum "$RUNNER_TEMP/idroid.apk"
+          scripts/ios-parts-from-apk.sh "$RUNNER_TEMP/idroid.apk"
+      - uses: actions/cache/save@v6
+        if: steps.fromapk.outcome == 'success'
+        with:
+          path: build/ios
+          key: ${{ steps.key.outputs.key }}
       - uses: actions/cache/restore@v6
         id: kept
         with:
