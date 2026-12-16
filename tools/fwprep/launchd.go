@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v20-sd680-1\n"
+const launchdPruneVersion = "p1-2-v20-sd680-2\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -43,6 +43,15 @@ var launchdDisabledLabels = []string{
 	"com.apple.safetyalertsd",
 	"com.apple.symptomsd-diag",
 	"com.apple.atc",
+	// sd680, with v0.9 (203 guest processes, 3.6 GB of swap, the keyboard's InputUI killed for
+	// memory): App Store ads, the repair-parts check, Quick Note's links, the content-cache
+	// lookup, emergency SOS (no cellular here) and the translation service, each running.
+	"com.apple.ap.promotedcontentd",
+	"com.apple.mobilerepaird",
+	"com.apple.synapse.contentlinkingd",
+	"com.apple.AssetCacheLocatorService",
+	"com.apple.sosd",
+	"com.apple.translationd",
 	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
 	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
 	// its MachServices, a synchronous request to com.apple.fairplayd.versioned waits for an
