@@ -17,7 +17,7 @@ Signed-off-by: FujiwaraSora-tha <FujiwaraSora-tha@users.noreply.github.com>
  4 files changed, 48 insertions(+), 12 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 7f0d461bf9246c6c56d15feaf3e2e2351b4c243f..695c246753d9e1009ce45114894972bb17272857 100644
+index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..5a34e4c5558d7fe072169c1636905a07f89724a5 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -789,13 +789,12 @@ pub(crate) const REQUIRED: &[Feature] = &[
@@ -45,7 +45,7 @@ index 7f0d461bf9246c6c56d15feaf3e2e2351b4c243f..695c246753d9e1009ce45114894972bb
      feature!(vulkan12.shader_float16 => ShaderFloat16),
      feature!(core.shader_storage_image_read_without_format => ShaderStorageImageReadWithoutFormat),
      feature!(vulkan12.shader_buffer_int64_atomics => ShaderBufferInt64Atomics),
-@@ -2016,7 +2018,13 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2025,7 +2027,13 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
      // The floor's limits hold the sampled-texture array's second elements
      // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
      let attachment_reads = true;
@@ -61,10 +61,10 @@ index 7f0d461bf9246c6c56d15feaf3e2e2351b4c243f..695c246753d9e1009ce45114894972bb
      if feedback_loop {
          for feature in ATTACHMENT_READS {
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 757c1c1b3ffdcd6d78f4d8cb31b888f79293d186..048b5a8da2f85ae11ec88733bfc92c93cae6622b 100644
+index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..b654e6e30c88f1dbdba6d09f0419f0e9231098a6 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -1492,13 +1492,24 @@ impl crate::Device {
+@@ -1499,13 +1499,24 @@ impl crate::Device {
                      let (lowered, bare, mut lowerings, kept) = match record {
                          Some((lowered, bare, lowerings)) => (lowered, bare, lowerings, true),
                          None => {
@@ -91,7 +91,7 @@ index 757c1c1b3ffdcd6d78f4d8cb31b888f79293d186..048b5a8da2f85ae11ec88733bfc92c93
                              (lowered, None, lowerings, false)
                          }
                      };
-@@ -2406,6 +2417,16 @@ struct Content {
+@@ -2433,6 +2444,16 @@ struct Content {
  /// without `VK_EXT_attachment_feedback_loop_layout`, or a shader-emulated extended-range blend
  /// that requires in-place input attachments): the own-inputs lowering already succeeded through set
  /// 3's input attachments, so the content keeps its own-inputs form alone (`Draws::needs_own_inputs`).
