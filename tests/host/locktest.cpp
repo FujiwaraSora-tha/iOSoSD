@@ -534,10 +534,13 @@ int main() {
   }
   // ZRAM-aware early-shed .appex eligibility (interactive extensions spared above 12%):
   if (!proc::is_early_shed_appex("/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget") ||
-      !proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
-      !proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension") ||
       !proc::is_early_shed_appex("/Applications/Clock.app/PlugIns/ClockComplication.appex/ClockComplication")) {
-    printf("is_early_shed_appex(widget/poster/wallpaper/complication): FAILED (expected true)\n");
+    printf("is_early_shed_appex(widget/complication): FAILED (expected true)\n");
+    failures++;
+  }
+  if (proc::is_early_shed_appex("/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster") ||
+      proc::is_early_shed_appex("/System/Library/PrivateFrameworks/Wallpaper.framework/PlugIns/WallpaperExtension.appex/WallpaperExtension")) {
+    printf("is_early_shed_appex(poster/wallpaper): FAILED (sd680 keeps them)\n");
     failures++;
   }
   if (proc::is_early_shed_appex(nullptr) ||

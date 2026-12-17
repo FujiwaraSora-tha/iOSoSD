@@ -1012,9 +1012,11 @@ bool is_early_shed_appex(const char* path) {
   const size_t slash = gp.rfind('/', appex);
   const std::string_view bundle =
       (slash == std::string_view::npos) ? gp.substr(0, appex) : gp.substr(slash + 1, appex - slash - 1);
+  // sd680: not the poster and wallpaper extensions. On a 6 GB phone the early level holds all the
+  // time (swap past a quarter of memory), and a shed MercuryPosterExtension, the Home Screen's
+  // wallpaper, came back to be shed 13 times in five minutes: the Home Screen waited for it at
+  // boot and the wallpaper went black. They are still shed below the interactive level.
   return bundle.find("Widget") != std::string_view::npos ||
-         bundle.find("Poster") != std::string_view::npos ||
-         bundle.find("Wallpaper") != std::string_view::npos ||
          bundle.find("Complication") != std::string_view::npos;
 }
 
