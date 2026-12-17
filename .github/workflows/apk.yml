@@ -59,8 +59,9 @@ env:
   NDK_VERSION: 29.0.14206865
   XCODE_VERSION: "27.2"
   # iOSoSD: the iDroid release this tree is merged from. Where the iOS parts' sources are still
-  # that release's, they are taken from its APK, with no Mac (ios-kept).
-  IDROID_BASE: v0.9
+  # that release's, they are taken from its APK, with no Mac (ios-kept). GPU29 is merged from
+  # iDroid 1d97ad1, whose iOS parts' sources are v0.10's to the file.
+  IDROID_BASE: v0.10
 
 jobs:
   ios-kept:
