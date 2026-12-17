@@ -177,16 +177,29 @@ final class GuestFiles {
      * read that plane in place, which a GPU without VK_EXT_attachment_feedback_loop_layout
      * cannot (backboardd aborts), and whose 10-bit words the display shows as 8-bit ones.
      * A file there with the key is left as it is.
+     *
+     * iOSoSD: also FrontBoard's launch watchdog scale, FBLaunchWatchdogScale (and its
+     * Override), as SpringBoard's defaults read it (FBApplicationProcessWatchdogPolicy). The
+     * watchdog gives an app 20 s to launch; Spotify and Project Sekai take longer on a
+     * Snapdragon 680 and were ended, their scene closed, before their first screen. Scale 4:
+     * 80 s. A file with the key is left as it is.
      */
     private static void shallowFramebuffer(File root) {
         File f = new File(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist");
         String key = "CAEnableDeepFramebuffer";
+        String watchdog = "FBLaunchWatchdogScale";
         try {
-            if (f.exists() && new String(readAll(f), java.nio.charset.StandardCharsets.ISO_8859_1).contains(key)) return;
+            if (f.exists()) {
+                String had = new String(readAll(f), java.nio.charset.StandardCharsets.ISO_8859_1);
+                if (had.contains(key) && had.contains(watchdog)) return;
+            }
             if (!f.getParentFile().isDirectory() && !f.getParentFile().mkdirs()) throw new IOException("no " + f.getParent());
             String plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
                     + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-                    + "<plist version=\"1.0\">\n<dict>\n\t<key>" + key + "</key>\n\t<false/>\n</dict>\n</plist>\n";
+                    + "<plist version=\"1.0\">\n<dict>\n\t<key>" + key + "</key>\n\t<false/>\n"
+                    + "\t<key>" + watchdog + "</key>\n\t<real>4</real>\n"
+                    + "\t<key>" + watchdog + "Override</key>\n\t<real>4</real>\n"
+                    + "</dict>\n</plist>\n";
             File fresh = new File(f.getPath() + ".new");
             try (OutputStream out = new FileOutputStream(fresh)) {
                 out.write(plist.getBytes(java.nio.charset.StandardCharsets.UTF_8));

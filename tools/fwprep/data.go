@@ -109,7 +109,9 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	// without VK_EXT_attachment_feedback_loop_layout cannot, and the display shows its 10-bit
 	// words as 8-bit ones. Also written by the app at every boot (GuestFiles.java), for a
 	// Data volume made before.
-	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false}); err != nil {
+	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false,
+		// iOSoSD: FrontBoard's launch watchdog at 80 s, not 20 (GuestFiles.java says why).
+		"FBLaunchWatchdogScale": 4.0, "FBLaunchWatchdogScaleOverride": 4.0}); err != nil {
 		return err
 	}
 	if err := stageSystemApps(root); err != nil {
