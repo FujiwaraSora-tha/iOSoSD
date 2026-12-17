@@ -33,27 +33,21 @@ const launchdPruneVersion = "p1-2-v29-sd680-2\n"
 var launchdDisabledLabels = []string{
 	// sd680 (a 6 GB phone): background work no app waits on, which with 130 guest processes
 	// filled RAM and swap and got iOS killed by Android's lmkd: Siri's voice assistant, software
-	// update, Maps sync and routing, Find My beaconing, iCloud music, emergency alerts,
-	// diagnostics, USB sync. (Not those launchdReenabledLabels names: each broke something.)
+	// update, Maps sync and routing. (Not those launchdReenabledLabels names: each broke
+	// something.) Find My beaconing, iCloud music, emergency alerts, diagnostics and USB sync,
+	// once here too, iDroid v0.10 keeps off itself (#2888).
 	"com.apple.systemvoiceassistant",
 	"com.apple.softwareupdateservicesd",
-	"com.apple.OTATaskingAgent",
 	"com.apple.Maps.mapssyncd",
 	"com.apple.navd",
 	"com.apple.maps.destinationd",
-	"com.apple.findmy.findmybeaconingd",
-	"com.apple.itunescloudd",
-	"com.apple.safetyalertsd",
-	"com.apple.symptomsd-diag",
-	"com.apple.atc",
 	// sd680, with v0.9 (203 guest processes, 3.6 GB of swap, the keyboard's InputUI killed for
 	// memory): App Store ads, the repair-parts check, Quick Note's links, the content-cache
-	// lookup, emergency SOS (no cellular here) and the translation service, each running.
+	// lookup and the translation service, each running (emergency SOS: iDroid's since #2888).
 	"com.apple.ap.promotedcontentd",
 	"com.apple.mobilerepaird",
 	"com.apple.synapse.contentlinkingd",
 	"com.apple.AssetCacheLocatorService",
-	"com.apple.sosd",
 	"com.apple.translationd",
 	// Absent SEP DRM, IOWatchdog, NVMe panic dump, CoreDevice TCP pairing. fairplayd is
 	// named for its SEP generation: H2 on the iPhone, A2 on the iPad. While launchd keeps
