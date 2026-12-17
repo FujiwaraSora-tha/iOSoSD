@@ -17,6 +17,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "base.h"
+
+extern bool cameraEncoderStarting(void);
+
 #define TORCH_DEVICE "/dev/idroid-torch"
 #define TORCH_REQUEST_MAGIC 0x52544449u /* 'IDTR' */
 #define TORCH_STATUS_MAGIC 0x53544449u  /* 'IDTS' */
@@ -40,31 +44,10 @@ struct __attribute__((packed)) TorchStatus {
   uint32_t max_strength;
   float level;
 };
-extern int CMDerivedObjectCreate(CFAllocatorRef, const void *, const void *,
-                                 CFTypeRef *);
+
 extern const void *FigCaptureDeviceGetClassID(void),
     *FigCaptureStreamGetClassID(void);
-extern void *CMBaseObjectGetDerivedStorage(CFTypeRef);
 
-typedef int (*CopyProperty)(CFTypeRef, CFStringRef, CFAllocatorRef,
-                            CFTypeRef *);
-typedef int (*SetProperty)(CFTypeRef, CFStringRef, CFTypeRef);
-struct Base {
-  uintptr_t version;
-  size_t storage;
-  void *equal;
-  int (*invalidate)(CFTypeRef);
-  void (*finalize)(CFTypeRef);
-  void *description;
-  CopyProperty copy;
-  SetProperty set;
-  void *barrier, *protocols;
-};
-struct Table {
-  const void *reserved;
-  const struct Base *base;
-  const void *methods;
-};
 struct StreamState {
   pthread_mutex_t lock;
   pthread_cond_t done;
@@ -536,6 +519,13 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, C
     buf = malloc(8 + capacity * 3 / 2);
     int64_t first = 0;
     CMTime base = kCMTimeInvalid;
+    // The viewfinder and recorder both retain buffers from this continuous output.
+    // Bound the backlog without limiting individual still requests.
+    NSDictionary *captureLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @6};
+    // VT holds source buffers while MediaCodec starts and returns its parameter sets.
+    // Allow up to 400 ms more at 30 fps, including the first replies after setup.
+    NSDictionary *startupLimits = @{(id)kCVPixelBufferPoolAllocationThresholdKey : @18};
+    int drainFrames = 0;
     while (buf) {
       uint8_t tag = 0;
       if (!read_all(fd, &tag, 1) || tag > 1) break;
@@ -552,8 +542,17 @@ static void pump(CFTypeRef stream, int fd, uint64_t session, NSArray *outputs, C
             continue;
           CVPixelBufferPoolRef pool = (CVPixelBufferPoolRef)output[@"BufferPool"];
           FrameHandler emit = output[@"PixelBufferHandler"];
+          NSDictionary *limits = captureLimits;
+          if (!still && cameraEncoderStarting()) {
+            drainFrames = 3;
+            limits = startupLimits;
+          } else if (!still && drainFrames) {
+            --drainFrames;
+            limits = startupLimits;
+          }
           CVPixelBufferRef pixel = NULL;
-          if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pixel))
+          if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                  NULL, pool, still ? NULL : (CFDictionaryRef)limits, &pixel))
             break;
           if (!fill_nv12(pixel, buf + 8, frameWidth, frameHeight)) {
             CVPixelBufferRelease(pixel);
