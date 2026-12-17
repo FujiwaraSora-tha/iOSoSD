@@ -22,6 +22,7 @@
 #include "loader.h"
 #include "lock.h"
 #include "log.h"
+#include "pacga.h"
 #include "plain_forms.h"
 #include "vm.h"
 
@@ -30,6 +31,9 @@ namespace {
 
 bool g_jscvt, g_address_pac, g_generic_pac, g_rcpc, g_sha3, g_lse, g_rcpc2, g_fp16;
 std::atomic<bool> g_cntpct{false};
+// sd680: off. fwprep -pacga makes the cache's PACGA an AND, and the trap below gives the same
+// AND; a keyed stub (#2350) would give a code the rewritten cache code does not.
+bool g_pacga_stubs = false;
 std::array<uint64_t, 2> g_generic_key;
 
 fpsimd_context* fp_context(mcontext_t& m) {
@@ -89,36 +93,12 @@ bool jscvt(mcontext_t& m, uint32_t insn) {
   return true;
 }
 
-// Software PACGA yields a keyed 32-bit code in the upper half of the result.
-// Keep the key across guest forks so related processes compute the same code.
+// Software PACGA yields a keyed 32-bit code in the upper half of the result
+// (kernel/pacga.cpp). Keep the key across guest forks so related processes compute the
+// same code; the stubs that replace a trapping PACGA read this same key (patch_pacga).
+// sd680: unused while fwprep -pacga rewrites the cache's PACGA as an AND (below).
 [[maybe_unused]] uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
-  const auto [k0, k1] = g_generic_key;
-  uint64_t v0 = 0x736f6d6570736575ull ^ k0;
-  uint64_t v1 = 0x646f72616e646f6dull ^ k1;
-  uint64_t v2 = 0x6c7967656e657261ull ^ k0;
-  uint64_t v3 = 0x7465646279746573ull ^ k1;
-  // SipHash-2-4 over the two 64-bit operands.
-  const auto round = [&] {
-    v0 += v1;
-    v1 = std::rotl(v1, 13) ^ v0;
-    v0 = std::rotl(v0, 32);
-    v2 += v3;
-    v3 = std::rotl(v3, 16) ^ v2;
-    v0 += v3;
-    v3 = std::rotl(v3, 21) ^ v0;
-    v2 += v1;
-    v1 = std::rotl(v1, 17) ^ v2;
-    v2 = std::rotl(v2, 32);
-  };
-  for (const uint64_t word : {pointer, modifier, uint64_t{16} << 56}) {
-    v3 ^= word;
-    round();
-    round();
-    v0 ^= word;
-  }
-  v2 ^= 0xff;
-  for (unsigned i = 0; i < 4; ++i) round();
-  return (v0 ^ v1 ^ v2 ^ v3) & 0xffffffff00000000ull;
+  return pacga::code(g_generic_key.data(), pointer, modifier);
 }
 
 // PACGA Xd, Xn, Xm|SP.
@@ -585,6 +565,12 @@ void note_fpcr(fpsimd_context* fp) {
 
 }  // namespace
 
+bool emulates_address_pac() { return g_address_pac; }
+bool emulates_generic_pac() { return g_generic_pac; }
+const uint64_t* generic_key() { return g_generic_key.data(); }
+void set_pacga_stubs(bool on) { g_pacga_stubs = on; }
+bool pacga_stubs() { return g_generic_pac && g_pacga_stubs; }
+
 void init() {
   const unsigned long hwcap = getauxval(AT_HWCAP);
   g_jscvt = !(hwcap & HWCAP_JSCVT);
@@ -718,6 +704,8 @@ bool emulate(ucontext_t* uc) {
   if (g_rcpc && (insn & 0x3ffffc00u) == 0x38bfc000u)
     return ldapr(m, insn);
   if (g_address_pac && address_pac(m, insn)) return true;
+  // Another thread may have rewritten a shared-cache PACGA to its stub after this thread trapped.
+  if (g_generic_pac && g_pacga_stubs && loader::is_pacga_branch(m.pc, insn)) return true;
   return rewritten_meanwhile(m.pc);
 }
 
