@@ -109,7 +109,7 @@ index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..b654e6e30c88f1dbdba6d09f0419f0e9
      let Error::Translation { error: inner, .. } = error else {
          return false;
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index 58db8b844588aaf63437677ce52310d97188b768..eb2ba49d57bdbd8a3ac98149daa5def8cb5f780e 100644
+index 2d629494e3e92339ac357cb2544a5ccb610f7685..3690caf26c50622b2d5fdcc77debcfb5e75dbaa6 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 @@ -119,6 +119,7 @@ pub(super) fn plan(
@@ -121,10 +121,10 @@ index 58db8b844588aaf63437677ce52310d97188b768..eb2ba49d57bdbd8a3ac98149daa5def8
          Some(_) => Unsupported::format_use(FormatCause::TwoPlaneBlend),
          None => Unsupported::not_implemented(Feature::Format),
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 7832f6b75beac7e1a77b30f83b9bada89d8b3745..d01783fb068cede2b9189e36183f5b21992a23f2 100644
+index 9706297fb35b8c62eaccd621d5d77547ef1251de..971fe8a143eecb3fa94d5f40750a49358e47164e 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-@@ -325,14 +325,12 @@ pub(crate) fn plane_multiply(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+@@ -336,14 +336,12 @@ pub(crate) fn plane_multiply(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
          && b.destination_rgb == BlendFactor::Zero
  }
  
@@ -143,7 +143,7 @@ index 7832f6b75beac7e1a77b30f83b9bada89d8b3745..d01783fb068cede2b9189e36183f5b21
  }
  
  /// Whether `f` is a blend factor shader-emulated extended-range blending evaluates in the
-@@ -520,7 +518,15 @@ pub(crate) fn extended_blend_for(
+@@ -537,7 +535,15 @@ pub(crate) fn extended_blend_for(
      };
      let pf = a.pixel_format;
      let refused = || match planes(pf) {
