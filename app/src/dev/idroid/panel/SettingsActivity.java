@@ -1171,9 +1171,6 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.licenses_notices,
                 "notices third party components 声明 第三方 组件", Page.LICENSES,
                 R.drawable.ic_ui_info, grey);
-        indexSetting(R.string.licenses_robot,
-                "robot icon cc by 机器人 图标 许可", Page.LICENSES,
-                R.drawable.ic_ui_info, grey);
         indexSetting(R.string.licenses_components,
                 "third party components libraries 第三方 组件 库 开源", Page.LICENSES,
                 R.drawable.ic_ui_info, grey);
