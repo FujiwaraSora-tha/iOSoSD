@@ -433,6 +433,15 @@ bool lse(mcontext_t& m, const Lse& d) {
     // sd680: Safari ended on a CASPAL whose operand could not be read; say what is there.
     char perms[5];
     host_perms(addr, perms);
+    // A writable mapping without PROT_READ ("-w-"): process_vm_readv refuses it (no VM_READ),
+    // but an arm64 page table has no write-only encoding, so Linux maps it readable and
+    // writable (arch/arm64/mm/mmap.c protection_map), as XNU does any VM_PROT_WRITE page.
+    // The guest asked iOS for it and reads it; the host atomic's load does too.
+    if (perms[1] == 'w') {
+      kLse[d.op == kCasp ? 4 : __builtin_ctz(d.size)][d.acq | d.rel << 1](d, m, addr);
+      m.pc += 4;
+      return true;
+    }
     logf("isa_compat: LSE operand %#llx (%u bytes) unreadable at pc %#llx: host %s, %s to the guest",
          (unsigned long long)addr, bytes, (unsigned long long)m.pc, perms,
          vm::is_free(addr & ~0xfffull, 0x1000) ? "free" : "allocated");
