@@ -3155,6 +3155,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // another process (RunningBoard ending an app or extension): SIGKILL with a reason.
         ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
              static_cast<int32_t>(a[0]), str ? gstr(str) : "");
+        // sd680: not the launch watchdog (0x8BADF00D, "process-launch watchdog transgression"),
+        // which gives an app 20 s of wall clock to finish launching. Spotify and Project Sekai
+        // need longer on a Snapdragon 680 (its ARMv8.1 atomics emulated) and were ended before
+        // their first screen; an iPhone lifts the same watchdog under a debugger.
+        if (str && strstr(gstr(str), "process-launch watchdog transgression")) {
+          logf("ikernel: launch watchdog for pid %d not carried out (pid %d asked)",
+               static_cast<int32_t>(a[0]), proc::self_pid());
+          return Sys::ok();
+        }
         const uint64_t k[3] = {a[0], 9, 0};
         return proc::kill(c, k);
       }

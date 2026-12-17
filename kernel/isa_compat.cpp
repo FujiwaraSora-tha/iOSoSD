@@ -391,9 +391,53 @@ constexpr LseFn kLse[5][4] = {  // [log2 size, or 4 for CASP][acq | rel << 1]
 // LSE2, an unaligned atomic is an alignment fault). Read-only guest memory is not probed:
 // a write there faults in the handler; write-held and copy-on-write snapshot memory is
 // let through by the fault handler first (signals.cpp), and the instruction goes again.
+// sd680: what the host maps at `addr` (its /proc/self/maps permissions), for the log of an
+// atomic left to fault. Read with read(2) in pieces: no stdio, and no allocation.
+void host_perms(uint64_t addr, char out[5]) {
+  memcpy(out, "none", 5);
+  const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  char buf[4096];
+  size_t have = 0;
+  for (;;) {
+    const ssize_t n = read(fd, buf + have, sizeof buf - have);
+    if (n <= 0) break;
+    have += static_cast<size_t>(n);
+    size_t start = 0;
+    for (size_t i = 0; i < have; ++i) {
+      if (buf[i] != '\n') continue;
+      uint64_t lo = 0, hi = 0;
+      size_t j = start;
+      while (j < i && buf[j] != '-') lo = lo * 16 + (buf[j] <= '9' ? buf[j] - '0' : (buf[j] | 32) - 'a' + 10), ++j;
+      ++j;
+      while (j < i && buf[j] != ' ') hi = hi * 16 + (buf[j] <= '9' ? buf[j] - '0' : (buf[j] | 32) - 'a' + 10), ++j;
+      if (addr >= lo && addr < hi && j + 5 <= i) {
+        memcpy(out, buf + j + 1, 4);
+        out[4] = 0;
+        close(fd);
+        return;
+      }
+      start = i + 1;
+    }
+    memmove(buf, buf + start, have - start);
+    have -= start;
+    if (have == sizeof buf) have = 0;  // a line longer than the buffer: not one of ours
+  }
+  close(fd);
+}
+
 bool lse(mcontext_t& m, const Lse& d) {
   const uint64_t addr = d.rn == 31 ? m.sp : m.regs[d.rn];
   const unsigned bytes = d.op == kCasp ? 2u * d.size : static_cast<unsigned>(d.size);
+  if (!(addr & (bytes - 1)) && !readable(addr, bytes)) {
+    // sd680: Safari ended on a CASPAL whose operand could not be read; say what is there.
+    char perms[5];
+    host_perms(addr, perms);
+    logf("isa_compat: LSE operand %#llx (%u bytes) unreadable at pc %#llx: host %s, %s to the guest",
+         (unsigned long long)addr, bytes, (unsigned long long)m.pc, perms,
+         vm::is_free(addr & ~0xfffull, 0x1000) ? "free" : "allocated");
+    return false;
+  }
   if ((addr & (bytes - 1)) || !readable(addr, bytes)) return false;
   kLse[d.op == kCasp ? 4 : __builtin_ctz(d.size)][d.acq | d.rel << 1](d, m, addr);
   m.pc += 4;
