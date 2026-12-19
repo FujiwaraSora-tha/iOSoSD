@@ -57,8 +57,9 @@ const char* routine_name(uint32_t id) {
 
 template <typename T>
 T arg(const Request& rq, uint32_t off) {  // offset into the inline data (after NDR)
-  T v;
-  memcpy(&v, rq.data + off, sizeof v);
+  T v{};
+  // A request too short for the field reads as zero: never a byte past what was sent.
+  if (off <= rq.data_size && rq.data_size - off >= sizeof v) memcpy(&v, rq.data + off, sizeof v);
   return v;
 }
 
@@ -68,11 +69,15 @@ class Reply {
  public:
   Reply(const Request& rq, uint8_t* out, uint32_t cap) : rq_(rq), out_(out), cap_(cap) {}
 
+  MethodReply method_buffer() const {
+    constexpr uint32_t prefix = 24 + 8 + 4;  // header, NDR, RetCode
+    if (cap_ < prefix) return {};
+    return {out_ + prefix, cap_ - prefix};
+  }
+
   // Simple reply carrying ret and the given payload.
   uint32_t simple(int32_t ret, const void* data = nullptr, uint32_t len = 0) {
-    header(false);
-    put_ndr();
-    put(&ret, 4);
+    begin_simple(ret);
     if (len) put(data, len);
     return finish();
   }
@@ -100,6 +105,12 @@ class Reply {
 
   uint32_t spec(const ReplySpec& sp) {
     bool complex = sp.ret == 0 && (!sp.ports.empty() || sp.has_ool);
+    if (!complex && sp.ret == 0 && sp.method.written) {
+      // The method already serialized its final result after this prefix.
+      begin_simple(sp.ret);
+      size_ += sp.method.written;
+      return finish();
+    }
     if (!complex) return simple(sp.ret, sp.payload.data(), static_cast<uint32_t>(sp.payload.size()));
     header(true);
     uint32_t count = static_cast<uint32_t>(sp.ports.size()) + (sp.has_ool ? 1 : 0);
@@ -147,6 +158,11 @@ class Reply {
   }
 
  private:
+  void begin_simple(int32_t ret) {
+    header(false);
+    put_ndr();
+    put(&ret, 4);
+  }
   void header(bool complex) {
     size_ = 24;
     complex_ = complex;
@@ -421,7 +437,8 @@ uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
   uint64_t limit = total / 2;
   if (limit < (1536ull << 20)) limit = 1536ull << 20;
   uint64_t remaining = limit > rss ? limit - rss : 0;
-  if (proc::memorystatus_level() < 25) {
+  const auto pressure = proc::memory_pressure();
+  if (pressure.incomplete || pressure.level < 25) {
     uint64_t host_avail = 0;
     if (proc::host_mem_available_bytes(&host_avail) && host_avail < remaining) remaining = host_avail;
   }
@@ -812,6 +829,50 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.ool_ports(names, count, MACH_MSG_TYPE_MOVE_SEND, &count, 4);
       return 0;
     }
+    case gen::MIG_thread_create_running_from_user: {
+      // (flavor, new_stateCnt, new_state[new_stateCnt]) -> child_act. A thread of no pthread,
+      // started at the state given: Netflix's NFWebCrypto obfuscation runtime makes one to read
+      // a socket option with and thread_terminate's it, and derives the key of its strings from
+      // what was read. XNU takes ARM_THREAD_STATE64, or ARM_THREAD_STATE carrying it after its
+      // arm_state_hdr; any other flavor or a short count is KERN_INVALID_ARGUMENT.
+      if (kind != Kobj::kTask) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        ILOG(kMissing, "thread_create_running in another task");
+        n = r.simple(5 /*KERN_FAILURE*/);
+        return 0;
+      }
+      uint32_t flavor = rq.data_size >= 8 ? arg<uint32_t>(rq, 0) : 0;
+      uint32_t count = rq.data_size >= 8 ? arg<uint32_t>(rq, 4) : 0;
+      if (count > 1296 || rq.data_size < 8 + 4ull * count) {  // THREAD_STATE_MAX
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      constexpr uint32_t kWords = sizeof(threads::GuestState) / 4;  // ARM_THREAD_STATE64_COUNT
+      uint32_t head = flavor == 1 ? 2 : 0;
+      if ((flavor != 6 && flavor != 1) || count < head + kWords ||
+          (head && (arg<uint32_t>(rq, 8) != 6 || arg<uint32_t>(rq, 12) != kWords))) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      threads::GuestState st;
+      memcpy(&st, rq.data + 8 + 4 * head, sizeof st);
+      uint32_t name = ipc::kobject_port(Kobj::kThread, 0);
+      if (int err = threads::spawn_state(st, name)) {
+        logf("ikernel: thread_create_running: %s", strerror(err));
+        ipc::kobject_destroy(name);
+        ipc::port_deallocate(name);
+        n = r.simple(6 /*KERN_RESOURCE_SHORTAGE*/);
+        return 0;
+      }
+      ILOG(kTrap, "  thread_create_running: port %#x pc %#llx sp %#llx", name,
+           (unsigned long long)st.pc, (unsigned long long)st.sp);
+      uint32_t disp = MACH_MSG_TYPE_MOVE_SEND;
+      n = r.ports(&name, &disp, 1);
+      return 0;
+    }
     case gen::MIG_task_info_from_user: {
       // task_info's simple request carries exactly flavor and output capacity after NDR.
       if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 8) {
@@ -968,24 +1029,85 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_host_get_exception_ports:
     case gen::MIG_task_get_exception_ports_from_user:
-    case gen::MIG_thread_get_exception_ports_from_user: {
-      // No handlers: 32 null port descriptors, then NDR, masksCnt 0 (the other arrays
-      // share that count and take no space).
-      uint32_t names[32] = {}, disp[32];
+    case gen::MIG_thread_get_exception_ports_from_user:
+    case gen::MIG_host_set_exception_ports:
+    case gen::MIG_task_set_exception_ports:
+    case gen::MIG_thread_set_exception_ports:
+    case gen::MIG_host_swap_exception_ports:
+    case gen::MIG_task_swap_exception_ports:
+    case gen::MIG_thread_swap_exception_ports: {
+      const bool is_get = rq.id == gen::MIG_host_get_exception_ports ||
+                          rq.id == gen::MIG_task_get_exception_ports_from_user ||
+                          rq.id == gen::MIG_thread_get_exception_ports_from_user;
+      const bool is_swap = rq.id == gen::MIG_host_swap_exception_ports ||
+                           rq.id == gen::MIG_task_swap_exception_ports ||
+                           rq.id == gen::MIG_thread_swap_exception_ports;
+      const bool is_host = rq.id == gen::MIG_host_get_exception_ports ||
+                           rq.id == gen::MIG_host_set_exception_ports ||
+                           rq.id == gen::MIG_host_swap_exception_ports;
+      const bool is_task = rq.id == gen::MIG_task_get_exception_ports_from_user ||
+                           rq.id == gen::MIG_task_set_exception_ports ||
+                           rq.id == gen::MIG_task_swap_exception_ports;
+      if (is_get) {
+        if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 36 || rq.data_size != 4) {
+          n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+          return 0;
+        }
+      } else {
+        uint32_t dcnt = 0;
+        if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+        if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 60 || dcnt != 1 || rq.nports != 1 ||
+            rq.data_size != 12) {
+          n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+          return 0;
+        }
+      }
+      if (is_host) {
+        if ((kind != Kobj::kHost && kind != Kobj::kHostPriv) || proc::cred().euid != 0) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+      } else if (is_task) {
+        if (kind != Kobj::kTask) {
+          n = r.simple(16 /*KERN_INVALID_TASK*/);
+          return 0;
+        }
+      } else if (kind != Kobj::kThread) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const ipc::ExcTarget target =
+          is_host ? ipc::ExcTarget::kHost : (is_task ? ipc::ExcTarget::kTask : ipc::ExcTarget::kThread);
+      const uint64_t tid = is_host ? 0 : (is_task ? rq.kobj_data : rq.remote);
+      const uint32_t mask = arg<uint32_t>(rq, 0);
+      if (!is_get && !is_swap) {
+        n = r.simple(ipc::exception_ports_set(target, tid, rq.kobj_pid, mask, rq.ports[0],
+                                              arg<int32_t>(rq, 4), arg<int32_t>(rq, 8)));
+        return 0;
+      }
+      ipc::ExceptionPorts ep{};
+      int kr = is_get ? ipc::exception_ports_get(target, tid, rq.kobj_pid, mask, &ep)
+                      : ipc::exception_ports_swap(target, tid, rq.kobj_pid, mask, rq.ports[0],
+                                                  arg<int32_t>(rq, 4), arg<int32_t>(rq, 8), &ep);
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
+      uint32_t disp[ipc::kMaxExceptionPorts];
       for (auto& x : disp) x = MACH_MSG_TYPE_MOVE_SEND;
-      uint32_t zero = 0;
-      n = r.ports(names, disp, 32, &zero, 4);
+      uint32_t payload[1 + 3 * ipc::kMaxExceptionPorts] = {};
+      payload[0] = ep.count;
+      if (ep.count) {
+        memcpy(payload + 1, ep.masks, 4 * ep.count);
+        memcpy(payload + 1 + ep.count, ep.behaviors, 4 * ep.count);
+        memcpy(payload + 1 + 2 * ep.count, ep.flavors, 4 * ep.count);
+      }
+      n = r.ports(ep.ports, disp, ipc::kMaxExceptionPorts, payload, 4 * (1 + 3 * ep.count));
       return 0;
     }
     case gen::MIG_host_set_special_port_from_user:
       // (which, port descriptor)
       n = r.simple(ipc::host_special_set(arg<int32_t>(rq, 0), rq.nports ? rq.ports[0] : 0));
-      return 0;
-    case gen::MIG_host_set_exception_ports:
-    case gen::MIG_task_set_exception_ports:
-    case gen::MIG_thread_set_exception_ports:
-      // Exceptions become signals here (no exception messages are sent): accepted.
-      n = r.simple(KERN_SUCCESS);
       return 0;
     case gen::MIG_mach_ports_register:  // _kernelrpc_mach_ports_register3: three ports
       for (uint32_t k = 0; k < 3 && k < rq.nports; ++k)
@@ -1066,6 +1188,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   }
   if (rq.id >= 2800 && rq.id < 2900) {
     ReplySpec sp;
+    if (rq.id == 2865 || rq.id == 2866) sp.method = r.method_buffer();
     if (iokit::serve(kind, rq, sp)) {
       *reply_notifier = sp.reply_notifier;
       n = r.spec(sp);
@@ -1265,34 +1388,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         path::format_proc_pid(maps_path, sizeof maps_path, hp, "/maps");
         int fd = open(maps_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-          const uint64_t glo = vm::kGuestLo, ghi = vm::guest_hi();
-          if (!memobj::try_procmap_query(
-                  fd, want > glo ? want : glo,
-                  [&](uint64_t rlo, uint64_t rhi, uint64_t roff, int rprot, bool rshared, const char*) {
-                    if (rlo >= ghi) return false;
-                    if (rprot == 0) return true;
-                    lo = rlo < glo ? glo : rlo;
-                    hi = rhi;
-                    off = roff;
-                    prot = rprot;
-                    shared = rshared;
-                    return false;
-                  },
-                  0, /*need_name=*/false)) {
-            memobj::MapsReader reader(want, glo, ghi);
-            static thread_local char text[1 << 16];
-            for (;;) {
-              ssize_t got = read(fd, text, sizeof text);
-              if (got <= 0) break;
-              if (reader.take(text, static_cast<size_t>(got))) {
-                lo = reader.lo;
-                hi = reader.hi;
-                off = reader.offset;
-                prot = reader.prot;
-                shared = reader.shared;
-                break;
-              }
-            }
+          memobj::Region region{};
+          if (memobj::region_from_maps_fd(fd, want, &region)) {
+            lo = region.lo;
+            hi = region.hi;
+            off = region.offset;
+            prot = region.prot;
+            shared = region.shared;
           }
           close(fd);
         }
@@ -1496,6 +1598,26 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
       return 0;
     }
+    case gen::MIG_mach_port_set_attributes: {
+      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[])
+      uint32_t cnt = rq.data_size >= 12 ? arg<uint32_t>(rq, 8) : 0;
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12 || cnt > 10 || rq.data_size != 12 + 4 * cnt) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t info[10] = {};
+      if (cnt) memcpy(info, rq.data + 12, 4 * cnt);
+      n = r.simple(ipc::port_set_attributes(arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
+      return 0;
+    }
     case gen::MIG_host_request_notification:  // calendar changes: never sent here
       n = r.simple(KERN_SUCCESS);
       return 0;
@@ -1514,6 +1636,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_resume:
       n = r.simple(thread_resume_port(rq.remote));
       return 0;
+    case gen::MIG_thread_terminate: {  // how thread_create_running's threads end
+      n = r.simple(kind == Kobj::kThread ? thread_terminate_port(rq.remote) : KERN_INVALID_ARGUMENT);
+      // The libsystem stub moves the send right in (thread_act_consume_ref_t): XNU's copyin
+      // takes it from the caller's space, whatever the answer. A stub that copies it (an
+      // app's own) keeps it, a dead name once the thread has ended.
+      if ((rq.bits & 0x1f) == 17 /*MACH_MSG_TYPE_MOVE_SEND*/) ipc::port_deallocate(rq.remote);
+      return 0;
+    }
     case gen::MIG_thread_get_state_to_user: {
       // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
       uint32_t flavor = arg<uint32_t>(rq, 0), count = arg<uint32_t>(rq, 4);
@@ -1579,19 +1709,67 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
       return 0;
     }
+    case gen::MIG_task_policy_get: {
+      // (flavor, count, get_default) -> policy_info[count], get_default
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size != 12) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      uint32_t flavor = arg<uint32_t>(rq, 0), want = arg<uint32_t>(rq, 4), get_default = arg<uint32_t>(rq, 8);
+      int32_t role = 0;
+      if ((kind != Kobj::kTask && kind != Kobj::kTaskName) ||
+          !proc::task_role_of_pid(rq.kobj_pid, &role)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t cnt;
+      uint32_t info[2] = {};
+      switch (flavor) {
+        case 1: cnt = 1; info[0] = get_default ? 0 : static_cast<uint32_t>(role); break;  // TASK_CATEGORY_POLICY
+        case 8: case 9: cnt = 2; break;  // TASK_BASE_QOS_POLICY, TASK_OVERRIDE_QOS_POLICY
+        default: cnt = 0; break;
+      }
+      if (!cnt || want < cnt) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t reply[4] = {cnt};
+      memcpy(reply + 1, info, 4 * cnt);
+      reply[1 + cnt] = get_default;
+      n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
+      return 0;
+    }
+    case gen::MIG_task_policy_set: {
+      // (flavor, count, policy_info[count]): only the role is kept
+      uint32_t cnt = rq.data_size >= 8 ? arg<uint32_t>(rq, 4) : 0;
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 8 || cnt > 16 || rq.data_size != 8 + 4 * cnt) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (arg<uint32_t>(rq, 0) == 1 && cnt >= 1 && kind == Kobj::kTask) {  // TASK_CATEGORY_POLICY
+        int32_t role = arg<int32_t>(rq, 8);
+        // XNU rejects a task setting its own category outside macOS.
+        if ((!identity::mac() && rq.kobj_pid == proc::self_pid()) || role < 1 || role > 7) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        if (role == 1 || role == 2 || role == 7)  // FOREGROUND, BACKGROUND, DEFAULT
+          proc::set_task_role_of_pid(rq.kobj_pid, role);
+      }
+      n = r.simple(KERN_SUCCESS);
+      return 0;
+    }
     default:
       break;
   }
   // Routines that only need success: set-calls and policy hints.
   switch (rq.id) {
     case gen::MIG_mach_port_assert_attributes:  // launchd checks its service ports' attributes
-    case gen::MIG_task_policy_set:
     case gen::MIG_thread_policy_set:
     case gen::MIG_thread_set_policy:
     case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:
     case gen::MIG_thread_depress_abort_from_user:
-    case gen::MIG_mach_port_set_attributes:
       n = r.simple(KERN_SUCCESS);
       return 0;
     default:

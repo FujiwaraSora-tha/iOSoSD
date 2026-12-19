@@ -6,6 +6,7 @@
 // plus short-buffer, unknown-flavor, retired-thread, and invalid-kobject error handling.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +27,7 @@
 #include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/signals.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
@@ -77,6 +80,49 @@ uint64_t eventlink_destroy(uint32_t) { return 0; }
 uint64_t eventlink_associate(uint32_t, uint8_t) { return 0; }
 int registered_get(int, int, uint32_t*) { return 4; }
 int registered_set(int, int, uint32_t) { return 0; }
+static int exc_calls = 0;
+static ExcTarget exc_last_target = ExcTarget::kHost;
+static uint64_t exc_last_tid = 0;
+static int32_t exc_last_pid = -1;
+static uint32_t exc_last_mask = 0, exc_last_port = 0;
+static int32_t exc_last_beh = 0, exc_last_flv = 0, exc_rc = 0;
+static ExceptionPorts exc_reply{};
+int exception_ports_get(ExcTarget target, uint64_t tid, int32_t pid, uint32_t mask, ExceptionPorts* out) {
+  ++exc_calls;
+  exc_last_target = target;
+  exc_last_tid = tid;
+  exc_last_pid = pid;
+  exc_last_mask = mask;
+  if (exc_rc) return exc_rc;
+  *out = exc_reply;
+  return 0;
+}
+int exception_ports_set(ExcTarget target, uint64_t tid, int32_t pid, uint32_t mask, uint32_t port,
+                        int32_t beh, int32_t flv) {
+  ++exc_calls;
+  exc_last_target = target;
+  exc_last_tid = tid;
+  exc_last_pid = pid;
+  exc_last_mask = mask;
+  exc_last_port = port;
+  exc_last_beh = beh;
+  exc_last_flv = flv;
+  return exc_rc;
+}
+int exception_ports_swap(ExcTarget target, uint64_t tid, int32_t pid, uint32_t mask, uint32_t port,
+                         int32_t beh, int32_t flv, ExceptionPorts* out) {
+  ++exc_calls;
+  exc_last_target = target;
+  exc_last_tid = tid;
+  exc_last_pid = pid;
+  exc_last_mask = mask;
+  exc_last_port = port;
+  exc_last_beh = beh;
+  exc_last_flv = flv;
+  if (exc_rc) return exc_rc;
+  *out = exc_reply;
+  return 0;
+}
 int port_deallocate(uint32_t) { return 0; }
 static int port_destroy_calls = 0;
 static int port_destroy_task = -1;
@@ -93,6 +139,17 @@ int port_destroy(int task, uint32_t name, int32_t expected_pid) {
 int port_get_refs(int, uint32_t, uint32_t, uint32_t*) { return 4; }
 int port_get_context(uint32_t, uint64_t*) { return 4; }
 int port_set_context(uint32_t, uint64_t) { return 0; }
+static int set_attr_calls = 0;
+static uint32_t set_attr_name = 0, set_attr_cnt = 0;
+static int32_t set_attr_flavor = 0, set_attr_val = 0, set_attr_rc = 0;
+int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count) {
+  ++set_attr_calls;
+  set_attr_name = name;
+  set_attr_flavor = flavor;
+  set_attr_cnt = count;
+  set_attr_val = (info && count > 0) ? info[0] : -1;
+  return set_attr_rc;
+}
 static int extract_calls = 0;
 static int extract_task = -1;
 static int32_t extract_pid = -1;
@@ -117,6 +174,8 @@ int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t d
 }
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+void kobject_destroy(uint32_t) {}
+void kobject_destroy_key(uint64_t) {}
 static uint32_t owned_thread;
 static uint32_t owned_self;
 // A thread's port as copyout_send hands it out again after the thread dropped its own right:
@@ -138,6 +197,10 @@ void set_reclaim_buffer(uint64_t, uint64_t) {}
 bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 }  // namespace ipc
 
+namespace threads {
+int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
+}  // namespace threads
+
 namespace proc {
 int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
@@ -147,9 +210,18 @@ bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t p) { return p == getpid() ? getpid() : -1; }
 int task_of_pid(int32_t) { return -1; }
-int32_t memorystatus_level() { return 0; }
-bool host_mem_available_bytes(uint64_t*) { return false; }
+static MemoryPressure pressure{80, false};
+static int host_reads;
+static constexpr uint64_t kFreeBytes = 4096;
+MemoryPressure memory_pressure() { return pressure; }
+bool host_mem_available_bytes(uint64_t* out) {
+  ++host_reads;
+  *out = kFreeBytes;
+  return true;
+}
 int task_suspend_resume(int, bool) { return 0; }
+bool task_role_of_pid(int32_t, int32_t*) { return false; }
+bool set_task_role_of_pid(int32_t, int32_t) { return false; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
@@ -167,14 +239,32 @@ int logical_prot(uint64_t, int p) { return p; }
 bool cow_fault(uint64_t) { return false; }
 bool prepare_write(uint64_t, uint64_t) { return false; }
 bool region(uint64_t, Region*) { return false; }
+bool region_from_maps_fd(int, uint64_t, Region*) { return false; }
 }  // namespace memobj
 
 namespace identity {
 bool ios() { return true; }
+bool mac() { return false; }
 }  // namespace identity
 
 namespace iokit {
-bool serve(mig::Kobj, const mig::Request&, mig::ReplySpec&) { return false; }
+static int direct_count;
+// Exercise the real MIG writer with both the legacy and the direct IOKit path.
+bool serve(mig::Kobj, const mig::Request& rq, mig::ReplySpec& out) {
+  if (rq.id != 2865 && rq.id != 2866) return false;
+  const uint8_t bytes[] = {9, 0, 1};
+  const uint64_t scalar = 0x1122334455667788ull;
+  if (rq.remote == 1) {
+    out.inband(bytes, sizeof bytes);
+    out.u32(1);
+    out.u64(scalar);
+    out.u64(0);
+  } else {
+    out.method_output(bytes, sizeof bytes, &scalar, 1, 0);
+    if (out.method.written) ++direct_count;
+  }
+  return true;
+}
 }  // namespace iokit
 
 namespace kevent {
@@ -241,7 +331,7 @@ struct ReplyView {
 };
 
 static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint32_t count,
-                             uint32_t payload_bytes, ReplyView* out) {
+                             uint32_t payload_bytes, ReplyView* out, uint32_t id = kMigThreadInfo) {
   uint8_t body[16] = {};
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
   memcpy(body, kNdr, 8);
@@ -252,7 +342,7 @@ static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint
   rq.size = 24 + 8 + payload_bytes;
   rq.remote = port;
   rq.local = 0x2003;
-  rq.id = kMigThreadInfo;
+  rq.id = id;
   rq.body = body;
   if (!mig::parse(rq)) return false;
 
@@ -296,13 +386,69 @@ static void* peer_main(void* arg) {
   return nullptr;
 }
 
+static void check_method_replies() {
+  for (uint32_t id : {2865u, 2866u}) {
+    for (unsigned cap = 0; cap <= 80; ++cap) {
+      uint8_t reply[2][80];
+      memset(reply, 0xa5, sizeof reply);
+      uint32_t sizes[2]{};
+      iokit::direct_count = 0;
+      for (int i = 0; i < 2; ++i) {
+        mig::Request rq{};
+        rq.id = id;
+        rq.local = 0x2003;
+        rq.remote = i + 1;
+        trap::Ctx ctx{};
+        uint64_t notifier = 0;
+        mig::serve(ctx, mig::Kobj::kIoConnect, rq, reply[i], cap, &sizes[i], &notifier);
+      }
+      if (sizes[0] != 64 || sizes[1] != sizes[0] || memcmp(reply[0], reply[1], 80) ||
+          iokit::direct_count != (cap >= 64)) {
+        check(false, "IOConnect reply and trailer");
+        return;
+      }
+    }
+  }
+  check(true, "IOConnect reply and trailer");
+}
+
+// Both os_proc_available_memory and TASK_VM_INFO use the same RSS budget.
+// A missing MemAvailable must not publish zero or skip the host cap.
+static void check_budget(long available, int expected_level, bool capped) {
+  proc::pressure = proc::pressure.sample(10000, available);
+  check(proc::memorystatus_level() == expected_level, "guest pressure reading");
+  proc::host_reads = 0;
+  const uint64_t self = mig::self_limit_bytes_remaining();
+  check(capped ? self == proc::kFreeBytes : self > proc::kFreeBytes, "self memory budget");
+  check(proc::host_reads == (capped ? 1 : 0), "self fallback count");
+
+  ReplyView reply{};
+  proc::host_reads = 0;
+  constexpr uint32_t kTaskPort = 0x4003, kTaskInfo = 3405;
+  check(call_thread_info(kTaskPort, mig::Kobj::kTask, 22, 93, 8, &reply, kTaskInfo) &&
+            reply.id == kTaskInfo + 100 && reply.ret == kKernSuccess && reply.count == 93,
+        "TASK_VM_INFO reply");
+  uint64_t remaining = 0;
+  memcpy(&remaining, reply.words + 336 / 4, sizeof remaining);
+  check(capped ? remaining == proc::kFreeBytes : remaining > proc::kFreeBytes, "task memory budget");
+  check(proc::host_reads == (capped ? 1 : 0), "task fallback count");
+}
+
 int main() {
+  check_method_replies();
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
   prctl(PR_SET_NAME, "twoyi-test", 0, 0, 0);
   ThreadHost* self = thread_prepare();
   self->tsd = kSelfTsd;
   __atomic_store_n(&self->thread_port, kSelfPort, __ATOMIC_RELEASE);
+
+  check_budget(6000, 60, false);
+  check_budget(-1, 60, true);  // MemTotal only
+  check_budget(-1, 60, true);
+  check_budget(2500, 25, false);
+  check_budget(2499, 24, true);
+  check_budget(7000, 70, false);
 
   // 1. Self THREAD_BASIC_INFO (flavor 3, count 10), including larger input count.
   ReplyView r1{};
@@ -531,6 +677,39 @@ int main() {
     ipc::owned_thread = PeerState::kPort;
   }
 
+  // thread_terminate finds its thread by the port's key, never by a thread's own name: the
+  // peer's own name (kPort) is stale here, a name that now stands for this thread's port. Taking
+  // the peer would send it kTerminateSignal, which this test has no handler for; this thread is
+  // only marked (it would end as its call returned).
+  {
+    const uint64_t kSelfKey = (1ull << 32) | kSelfPort, kPeerKey = (1ull << 32) | PeerState::kPort;
+    const uint64_t self_saved = __atomic_load_n(&self->thread_port_key, __ATOMIC_ACQUIRE);
+    const uint64_t peer_saved = __atomic_load_n(&pth->thread_port_key, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&self->thread_port_key, kSelfKey, __ATOMIC_RELEASE);
+    __atomic_store_n(&pth->thread_port_key, kPeerKey, __ATOMIC_RELEASE);
+    ipc::owned_thread = 0;
+    ipc::remap_from = kSelfPort;
+    ipc::remap_to = PeerState::kPort;
+    const int32_t self_count = __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(PeerState::kPort) == 0 && __atomic_load_n(&self->terminating, __ATOMIC_SEQ_CST) == 1 &&
+              __atomic_load_n(&pth->terminating, __ATOMIC_SEQ_CST) == 0,
+          "thread_terminate takes the thread whose port a stale own name now names, by its key");
+    check(thread_terminate_port(PeerState::kPort) == 37, "a second thread_terminate is KERN_TERMINATED");
+    __atomic_store_n(&self->terminating, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&self->suspend_count, self_count, __ATOMIC_SEQ_CST);
+    // A pthread's thread (bsdthread_create's, a workqueue thread's) is refused, as XNU does.
+    ipc::remap_from = ipc::remap_to = 0;
+    ipc::owned_thread = PeerState::kPort;
+    __atomic_store_n(&pth->pthread_made, 1, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(PeerState::kPort) == 53 && __atomic_load_n(&pth->terminating, __ATOMIC_SEQ_CST) == 0 &&
+              __atomic_load_n(&pth->suspend_count, __ATOMIC_SEQ_CST) == 0,
+          "thread_terminate refuses a pthread's thread with KERN_DENIED and marks nothing");
+    __atomic_store_n(&pth->pthread_made, 0, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(0x5998) == 4, "thread_terminate of a name that is no thread is KERN_INVALID_ARGUMENT");
+    __atomic_store_n(&self->thread_port_key, self_saved, __ATOMIC_RELEASE);
+    __atomic_store_n(&pth->thread_port_key, peer_saved, __ATOMIC_RELEASE);
+  }
+
   peer.stop.store(true, std::memory_order_release);
   pthread_join(pt, nullptr);
 
@@ -613,6 +792,255 @@ int main() {
     check(call_port_destroy(mig::Kobj::kTaskInfo, 3, 4242, 0, 0x1503, 4, &rsize, &rid, &ret) &&
               ret == -303 && ipc::port_destroy_calls == before,
           "mach_port_destroy rejects task_info port via MIG kobject filter");
+  }
+
+  // 4b2. mach_port_set_attributes (MIG 3218) wire validation, task filter, and argument forwarding.
+  {
+    auto call_set_attr = [](mig::Kobj kind, uint64_t kdata, uint32_t bits, uint32_t name, int32_t flavor,
+                            uint32_t cnt, int32_t val, uint32_t body_bytes, uint32_t* rsize, uint32_t* rid,
+                            int32_t* ret) {
+      uint8_t body[64] = {0, 0, 0, 0, 1, 0, 0, 0};  // NDR
+      memcpy(body + 8, &name, 4);
+      memcpy(body + 12, &flavor, 4);
+      memcpy(body + 16, &cnt, 4);
+      memcpy(body + 20, &val, 4);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + body_bytes;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3218;  // MIG_mach_port_set_attributes
+      rq.body = body;
+      rq.kobj_data = kdata;
+      if (!mig::parse(rq)) return false;
+      uint8_t reply[256] = {};
+      uint64_t notifier = 0;
+      trap::Ctx ctx{};
+      mig::serve(ctx, kind, rq, reply, sizeof reply, rsize, &notifier);
+      if (*rsize < 36) return false;
+      memcpy(rid, reply + 20, 4);
+      memcpy(ret, reply + 32, 4);
+      return true;
+    };
+    uint32_t rsize = 0, rid = 0;
+    int32_t ret = -1;
+    ipc::set_attr_calls = 0;
+    ipc::set_attr_rc = 0;
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 7, 24, &rsize, &rid, &ret) &&
+              rsize == 36 && rid == 3318 && ret == 0 && ipc::set_attr_calls == 1 &&
+              ipc::set_attr_name == 0x1903 && ipc::set_attr_flavor == 1 && ipc::set_attr_cnt == 1 &&
+              ipc::set_attr_val == 7,
+          "mach_port_set_attributes forwards name, flavor, count, and info");
+    ipc::set_attr_rc = 18;  // KERN_INVALID_VALUE
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 9999, 24, &rsize, &rid, &ret) &&
+              ret == 18 && ipc::set_attr_calls == 2,
+          "mach_port_set_attributes propagates KERN_INVALID_VALUE");
+    int before = ipc::set_attr_calls;
+    check(call_set_attr(mig::Kobj::kTask, 0, 0, 0x1903, 1, 1, 1, 20, &rsize, &rid, &ret) &&
+              ret == -304 && ipc::set_attr_calls == before,
+          "mach_port_set_attributes rejects truncated payload with MIG_BAD_ARGUMENTS");
+    check(call_set_attr(mig::Kobj::kTask, 2, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
+              ret == 4 && ipc::set_attr_calls == before,
+          "mach_port_set_attributes rejects remote task with KERN_INVALID_ARGUMENT");
+    check(call_set_attr(mig::Kobj::kHost, 0, 0, 0x1903, 1, 1, 1, 24, &rsize, &rid, &ret) &&
+              ret == 16 && ipc::set_attr_calls == before,
+          "mach_port_set_attributes rejects non-task kobject with KERN_INVALID_TASK");
+  }
+
+  // 4b3. *_get/set/swap_exception_ports MIG wire encoding & target validation.
+  {
+    auto call_exc_get = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t remote, uint32_t id,
+                           uint32_t mask, uint32_t bits, uint32_t body_bytes, uint8_t* reply,
+                           uint32_t cap, uint32_t* rsize) {
+      uint8_t body[32] = {0, 0, 0, 0, 1, 0, 0, 0};  // NDR
+      memcpy(body + 8, &mask, 4);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + body_bytes;
+      rq.remote = remote;
+      rq.local = 0x2003;
+      rq.id = id;
+      rq.body = body;
+      rq.kobj_data = kdata;
+      rq.kobj_pid = kpid;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, cap, rsize, &notifier);
+      return true;
+    };
+    auto call_exc_set_swap = [](mig::Kobj kind, uint64_t kdata, int32_t kpid, uint32_t remote, uint32_t id,
+                                uint32_t bits, uint32_t new_port, uint32_t mask, int32_t beh, int32_t flv,
+                                uint32_t body_bytes, uint8_t* reply, uint32_t cap, uint32_t* rsize) {
+      uint8_t body[64] = {};
+      uint32_t one = 1;
+      memcpy(body, &one, 4);  // descriptor count
+      memcpy(body + 4, &new_port, 4);
+      body[15] = 0;  // MACH_MSG_PORT_DESCRIPTOR
+      uint8_t ndr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 16, ndr, 8);
+      memcpy(body + 24, &mask, 4);
+      memcpy(body + 28, &beh, 4);
+      memcpy(body + 32, &flv, 4);
+      mig::Request rq{};
+      rq.bits = bits;
+      rq.size = 24 + body_bytes;
+      rq.remote = remote;
+      rq.local = 0x2003;
+      rq.id = id;
+      rq.body = body;
+      rq.kobj_data = kdata;
+      rq.kobj_pid = kpid;
+      if (!mig::parse(rq)) return false;
+      trap::Ctx ctx{};
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, cap, rsize, &notifier);
+      return true;
+    };
+
+    uint8_t reply[2048] = {};
+    uint32_t rsize = 0;
+    ipc::exc_calls = 0;
+    ipc::exc_rc = 0;
+    ipc::exc_reply = {};
+    ipc::exc_reply.count = 2;
+    ipc::exc_reply.masks[0] = 0x2;
+    ipc::exc_reply.ports[0] = 0x4103;
+    ipc::exc_reply.behaviors[0] = static_cast<int32_t>(0x80000001u);
+    ipc::exc_reply.flavors[0] = 6;
+    ipc::exc_reply.masks[1] = 0x400;
+    ipc::exc_reply.ports[1] = 0x4203;
+    ipc::exc_reply.behaviors[1] = 3;
+    ipc::exc_reply.flavors[1] = 1;
+
+    check(call_exc_set_swap(mig::Kobj::kTask, 5, 4242, 0x103, 3415 /*task_swap_exception_ports*/,
+                            0x80000000u, 0x5503, 0x402, 0x80000001u, 6, 36, reply, sizeof reply, &rsize),
+          "task_swap_exception_ports served");
+    // Reply: 24 header + 4 desc_cnt + 32*12 descs + 8 NDR + 4 masksCnt + 2*4 masks + 2*4 beh + 2*4 flv = 448 bytes.
+    uint32_t rbits = 0, rid = 0, dcnt = 0, p0 = 0, p1 = 0, p2 = 0, mcnt = 0;
+    uint32_t rm[2] = {};
+    int32_t rb[2] = {}, rf[2] = {};
+    memcpy(&rbits, reply, 4);
+    memcpy(&rid, reply + 20, 4);
+    memcpy(&dcnt, reply + 24, 4);
+    memcpy(&p0, reply + 28, 4);
+    memcpy(&p1, reply + 28 + 12, 4);
+    memcpy(&p2, reply + 28 + 24, 4);
+    const uint32_t pay = 24 + 4 + 32 * 12 + 8;  // after header, 32 port descriptors, and NDR
+    memcpy(&mcnt, reply + pay, 4);
+    memcpy(rm, reply + pay + 4, 8);
+    memcpy(rb, reply + pay + 12, 8);
+    memcpy(rf, reply + pay + 20, 8);
+    check(rsize == 448 && (rbits & 0x80000000u) && rid == 3515 && dcnt == 32 &&
+              p0 == 0x4103 && p1 == 0x4203 && p2 == 0 && mcnt == 2 &&
+              rm[0] == 0x2 && rm[1] == 0x400 &&
+              rb[0] == static_cast<int32_t>(0x80000001u) && rb[1] == 3 &&
+              rf[0] == 6 && rf[1] == 1 &&
+              ipc::exc_calls == 1 && ipc::exc_last_target == ipc::ExcTarget::kTask &&
+              ipc::exc_last_tid == 5 && ipc::exc_last_pid == 4242 &&
+              ipc::exc_last_mask == 0x402 && ipc::exc_last_port == 0x5503,
+          "task_swap_exception_ports returns 32 descriptors, PID, and SameCount arrays");
+
+    ipc::exc_reply = {};
+    check(call_exc_get(mig::Kobj::kThread, 0, -1, 0x9903, 3614 /*thread_get_exception_ports_from_user*/,
+                       0x2, 0, 12, reply, sizeof reply, &rsize),
+          "thread_get_exception_ports served");
+    memcpy(&rid, reply + 20, 4);
+    memcpy(&mcnt, reply + pay, 4);
+    check(rsize == pay + 4 && rid == 3714 && mcnt == 0 &&
+              ipc::exc_last_target == ipc::ExcTarget::kThread && ipc::exc_last_tid == 0x9903,
+          "thread_get_exception_ports forwards rq.remote and returns 424-byte empty reply");
+
+    // Privileged caller (euid == 0) accesses host exception ports via kHost and kHostPriv.
+    proc::cred().euid = 0;
+    check(call_exc_set_swap(mig::Kobj::kHost, 0, -1, 0x203, 416 /*host_swap_exception_ports*/,
+                            0x80000000u, 0, 0x400, 1, 0, 36, reply, sizeof reply, &rsize) &&
+              ipc::exc_last_target == ipc::ExcTarget::kHost && ipc::exc_last_port == 0,
+          "host_swap_exception_ports forwards kHost when euid==0");
+    check(call_exc_set_swap(mig::Kobj::kHostPriv, 0, -1, 0x303, 416 /*host_swap_exception_ports*/,
+                            0x80000000u, 0, 0x400, 1, 0, 36, reply, sizeof reply, &rsize) &&
+              ipc::exc_last_target == ipc::ExcTarget::kHost && ipc::exc_last_port == 0,
+          "host_swap_exception_ports forwards kHostPriv when euid==0");
+
+    // Unprivileged caller (euid != 0) is rejected on host_get/set/swap across kHost and kHostPriv.
+    proc::cred().euid = 501;
+    int32_t err = 0;
+    int before_priv = ipc::exc_calls;
+    for (auto hk : {mig::Kobj::kHost, mig::Kobj::kHostPriv}) {
+      uint32_t hrem = hk == mig::Kobj::kHost ? 0x203u : 0x303u;
+      check(call_exc_get(hk, 0, -1, hrem, 415 /*host_get_exception_ports*/, 0x2, 0, 12,
+                         reply, sizeof reply, &rsize),
+            "unprivileged host_get_exception_ports served");
+      memcpy(&err, reply + 32, 4);
+      check(err == 4 /*KERN_INVALID_ARGUMENT*/ && ipc::exc_calls == before_priv,
+            "unprivileged host_get_exception_ports returns KERN_INVALID_ARGUMENT");
+
+      check(call_exc_set_swap(hk, 0, -1, hrem, 414 /*host_set_exception_ports*/,
+                              0x80000000u, 0x5503, 0x2, 1, 0, 36, reply, sizeof reply, &rsize),
+            "unprivileged host_set_exception_ports served");
+      memcpy(&err, reply + 32, 4);
+      check(err == 4 && ipc::exc_calls == before_priv,
+            "unprivileged host_set_exception_ports returns KERN_INVALID_ARGUMENT");
+
+      check(call_exc_set_swap(hk, 0, -1, hrem, 416 /*host_swap_exception_ports*/,
+                              0x80000000u, 0x5503, 0x2, 1, 0, 36, reply, sizeof reply, &rsize),
+            "unprivileged host_swap_exception_ports served");
+      memcpy(&err, reply + 32, 4);
+      check(err == 4 && ipc::exc_calls == before_priv,
+            "unprivileged host_swap_exception_ports returns KERN_INVALID_ARGUMENT");
+    }
+    proc::cred().euid = 0;
+
+    check(call_exc_set_swap(mig::Kobj::kHost, 0, -1, 0x203, 3413 /*task_set_exception_ports*/,
+                            0x80000000u, 0, 0x2, 1, 0, 36, reply, sizeof reply, &rsize),
+          "task_set_exception_ports rejects kHost");
+    memcpy(&err, reply + 32, 4);
+    check(err == 16 /*KERN_INVALID_TASK*/, "task_set_exception_ports on kHost returns KERN_INVALID_TASK");
+
+    check(call_exc_set_swap(mig::Kobj::kTask, 0, 4242, 0x103, 3615 /*thread_swap_exception_ports*/,
+                            0x80000000u, 0, 0x2, 1, 0, 36, reply, sizeof reply, &rsize),
+          "thread_swap_exception_ports rejects kTask");
+    memcpy(&err, reply + 32, 4);
+    check(err == 4 /*KERN_INVALID_ARGUMENT*/, "thread_swap_exception_ports on kTask returns KERN_INVALID_ARGUMENT");
+
+    int before_exc = ipc::exc_calls;
+    check(call_exc_set_swap(mig::Kobj::kTask, 0, 4242, 0x103, 3415, 0, 0, 0x2, 1, 0, 36, reply, sizeof reply, &rsize),
+          "task_swap_exception_ports rejects non-complex request");
+    memcpy(&err, reply + 32, 4);
+    check(err == -304 && ipc::exc_calls == before_exc,
+          "task_swap_exception_ports non-complex request returns MIG_BAD_ARGUMENTS");
+
+    // Malformed complex request with an extra OOL descriptor (dcnt=2, 76 bytes, nports=1, data_size=12).
+    for (uint32_t bad_id : {3413u /*task_set_exception_ports*/, 3415u /*task_swap_exception_ports*/}) {
+      uint8_t bad_body[52] = {};
+      uint32_t dcnt_two = 2, nport = 0x5503, bmask = 0x2;
+      int32_t bbeh = 1, bflv = 6;
+      memcpy(bad_body, &dcnt_two, 4);
+      memcpy(bad_body + 4, &nport, 4);
+      bad_body[15] = 0;   // MACH_MSG_PORT_DESCRIPTOR (12 bytes)
+      bad_body[27] = 1;   // MACH_MSG_OOL_DESCRIPTOR (16 bytes)
+      uint8_t ndr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(bad_body + 32, ndr, 8);
+      memcpy(bad_body + 40, &bmask, 4);
+      memcpy(bad_body + 44, &bbeh, 4);
+      memcpy(bad_body + 48, &bflv, 4);
+      mig::Request brq{};
+      brq.bits = 0x80000000u;
+      brq.size = 24 + sizeof bad_body;  // 76 bytes
+      brq.remote = 0x103;
+      brq.local = 0x2003;
+      brq.id = bad_id;
+      brq.body = bad_body;
+      brq.kobj_data = 5;
+      brq.kobj_pid = 4242;
+      check(mig::parse(brq), "malformed extra-descriptor request parses");
+      trap::Ctx ctx{};
+      uint64_t notifier = 0;
+      mig::serve(ctx, mig::Kobj::kTask, brq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(&err, reply + 32, 4);
+      check(err == -304 && ipc::exc_calls == before_exc,
+            "extra-descriptor exception set/swap request returns MIG_BAD_ARGUMENTS without IPC call");
+    }
   }
 
   // 4c. mach_port_extract_right (MIG 3215): another task's goes to ipc with the pid captured
