@@ -564,6 +564,21 @@ final class Gpu {
         return hasDriver(c, Driver.TURNIP);
     }
 
+    /**
+     * sd680: an Adreno 610 (kgsl's gpu_model "Adreno610v2" on a Galaxy A05s; SoC SM6225 where
+     * the file cannot be read). Under Turnip its feedback-loop path has no form for backboardd's
+     * two-plane XR10 blend and backboardd aborts, so the shim hides the feedback-loop extensions
+     * (gpu/host/vulkan_shim.h) and colours are read through input attachments. Other GPUs keep them.
+     */
+    static boolean adreno610() {
+        try {
+            byte[] b = Files.readAllBytes(new File("/sys/class/kgsl/kgsl-3d0/gpu_model").toPath());
+            return new String(b, StandardCharsets.US_ASCII).trim().startsWith("Adreno610");
+        } catch (IOException | RuntimeException e) {
+            return Build.VERSION.SDK_INT >= 31 && "SM6225".equals(Build.SOC_MODEL);
+        }
+    }
+
     private static List<String> driver(Context c, Driver drv) {
         List<String> o = new ArrayList<>();
         if (drv == Driver.SYSTEM) return o;
@@ -576,6 +591,7 @@ final class Gpu {
                     "--driver", libs);
         } else {
             Collections.addAll(o, "--env", "IDROID_VULKAN_DRIVER_NAME=" + TURNIP);
+            if (adreno610()) Collections.addAll(o, "--env", "IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1");
             for (String env : TurnipMode.current(c).env) Collections.addAll(o, "--env", env);
             Collections.addAll(o, "--driver", libs);
         }

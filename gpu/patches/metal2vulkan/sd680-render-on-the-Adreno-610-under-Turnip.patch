@@ -4,23 +4,27 @@ Date: Mon, 14 Dec 2026 09:34:08 +0700
 Subject: [PATCH] sd680: render on the Adreno 610 under Turnip
 
 16-bit storage is optional (the word form where the device lacks it),
-the attachment feedback loop is never used (input attachments instead),
 and a raster order group refused for want of pixel interlock falls back
 to the copy form, so backboardd's compositor pipelines are made.
 
+The feedback loop is no longer turned off here for every GPU: on the
+Adreno 610 the app has the shim hide its extensions
+(IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1), and colours are read through
+input attachments there.
+
 Signed-off-by: FujiwaraSora-tha <FujiwaraSora-tha@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/floor.rs      | 14 ++++++++---
+ crates/metal2vulkan-runtime/src/floor.rs      |  6 +++--
  crates/metal2vulkan-runtime/src/render.rs     | 25 +++++++++++++++++--
  .../lower/stage_io/extended_unorm_color.rs    |  1 +
  .../src/pipeline/extended_blend.rs            | 20 +++++++++------
- 4 files changed, 48 insertions(+), 12 deletions(-)
+ 4 files changed, 41 insertions(+), 11 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..5a34e4c5558d7fe072169c1636905a07f89724a5 100644
+index db98fca6860abde682c437b76edd390149323b6d..157f50bc37c43284812fc0370bbcaaa0f099b499 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -789,13 +789,12 @@ pub(crate) const REQUIRED: &[Feature] = &[
+@@ -792,13 +792,12 @@ pub(crate) const REQUIRED: &[Feature] = &[
      // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
      // requires it of every device.
      feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
@@ -35,7 +39,7 @@ index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..5a34e4c5558d7fe072169c1636905a07
      feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
      feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
      feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
-@@ -920,6 +919,9 @@ pub(crate) const PORTABILITY_STATED: &[Feature] = &[
+@@ -923,6 +922,9 @@ pub(crate) const PORTABILITY_STATED: &[Feature] = &[
  /// The features the runtime uses only where the device reports them. Each answer chooses one of
  /// two forms; no other feature does.
  pub(crate) const OPTIONAL: &[Feature] = &[
@@ -45,26 +49,11 @@ index 6a7c9a59a2e7fa8a748ab1932883a1e6a30a2a45..5a34e4c5558d7fe072169c1636905a07
      feature!(vulkan12.shader_float16 => ShaderFloat16),
      feature!(core.shader_storage_image_read_without_format => ShaderStorageImageReadWithoutFormat),
      feature!(vulkan12.shader_buffer_int64_atomics => ShaderBufferInt64Atomics),
-@@ -2025,7 +2027,13 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
-     // The floor's limits hold the sampled-texture array's second elements
-     // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
-     let attachment_reads = true;
--    let feedback_loop = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
-+    // sd680: never the feedback loop, so colors are read in place through input attachments
-+    // (the Adreno 840's form, `render.rs`: `variant.input_attachments = inputs && !feedback_loop`).
-+    // Only that form blends a two-plane XR10 color in the shader; under the feedback loop
-+    // backboardd's `fixed_frag_lph_cph` (one, one minus source color) had no form and was
-+    // refused, aborting backboardd, on the Adreno 610 under Turnip.
-+    let feedback_loop = false
-+        && ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
-         && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
-     if feedback_loop {
-         for feature in ATTACHMENT_READS {
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..b654e6e30c88f1dbdba6d09f0419f0e9231098a6 100644
+index f120d0e4a39d11c88422627b84d2cfed12dcf30d..df06583adfd8c499b576f46a4dc7a22525766632 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -1499,13 +1499,24 @@ impl crate::Device {
+@@ -1514,13 +1514,24 @@ impl crate::Device {
                      let (lowered, bare, mut lowerings, kept) = match record {
                          Some((lowered, bare, lowerings)) => (lowered, bare, lowerings, true),
                          None => {
@@ -91,7 +80,7 @@ index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..b654e6e30c88f1dbdba6d09f0419f0e9
                              (lowered, None, lowerings, false)
                          }
                      };
-@@ -2433,6 +2444,16 @@ struct Content {
+@@ -2494,6 +2505,16 @@ struct Content {
  /// without `VK_EXT_attachment_feedback_loop_layout`, or a shader-emulated extended-range blend
  /// that requires in-place input attachments): the own-inputs lowering already succeeded through set
  /// 3's input attachments, so the content keeps its own-inputs form alone (`Draws::needs_own_inputs`).
@@ -109,10 +98,10 @@ index 3545a110f7c7cb40dc5baef8dd350598597c4ea4..b654e6e30c88f1dbdba6d09f0419f0e9
      let Error::Translation { error: inner, .. } = error else {
          return false;
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index 2d629494e3e92339ac357cb2544a5ccb610f7685..3690caf26c50622b2d5fdcc77debcfb5e75dbaa6 100644
+index 13999f391e1006bb62e04c12ec8992ee1355177e..ea84d3e9e3def450965b8989fddf6ade8d7efc53 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-@@ -119,6 +119,7 @@ pub(super) fn plan(
+@@ -151,6 +151,7 @@ fn can_read_color_in_place(cx: &SelectCx<'_>, color: u32) -> bool {
  }
  
  fn refused_blend(e: ExtendedUnormColor) -> Error {
@@ -121,10 +110,10 @@ index 2d629494e3e92339ac357cb2544a5ccb610f7685..3690caf26c50622b2d5fdcc77debcfb5
          Some(_) => Unsupported::format_use(FormatCause::TwoPlaneBlend),
          None => Unsupported::not_implemented(Feature::Format),
 diff --git a/crates/metal2vulkan/src/pipeline/extended_blend.rs b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-index 9706297fb35b8c62eaccd621d5d77547ef1251de..971fe8a143eecb3fa94d5f40750a49358e47164e 100644
+index 57722be8813953f94fbdc040e39625b6bb8a5e8b..d5e24a22ed32bb6b5c02d4bf5d041e4d1b807c0a 100644
 --- a/crates/metal2vulkan/src/pipeline/extended_blend.rs
 +++ b/crates/metal2vulkan/src/pipeline/extended_blend.rs
-@@ -336,14 +336,12 @@ pub(crate) fn plane_multiply(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+@@ -342,14 +342,12 @@ pub(crate) fn plane_multiply(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
          && b.destination_rgb == BlendFactor::Zero
  }
  
@@ -143,7 +132,7 @@ index 9706297fb35b8c62eaccd621d5d77547ef1251de..971fe8a143eecb3fa94d5f40750a4935
  }
  
  /// Whether `f` is a blend factor shader-emulated extended-range blending evaluates in the
-@@ -537,7 +535,15 @@ pub(crate) fn extended_blend_for(
+@@ -571,7 +569,15 @@ pub(crate) fn extended_blend_with(
      };
      let pf = a.pixel_format;
      let refused = || match planes(pf) {
