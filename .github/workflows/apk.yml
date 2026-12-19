@@ -58,13 +58,12 @@ env:
   RVG_COMMITTED_METALLIBS: 1
   NDK_VERSION: 29.0.14206865
   XCODE_VERSION: "27.2"
-  # iOSoSD: the iDroid release (v0.10) or beta commit this tree is merged from. Where the iOS
-  # parts' sources are still its own, they are taken from its APK, with no Mac (ios-kept). A beta
-  # commit's APK is iDroid's moving "beta" release: taken only while its SHA-256 is the one given
-  # here (the APK built from that commit), else a Mac builds the parts. GPU31 is merged from
-  # iDroid beta 0.10-265-g8561226.
-  IDROID_BASE: 8561226e5b8c7455582ab2903ad5471f7135d35a
-  IDROID_BASE_APK_SHA256: f6526723b067d9660ab8de57dfd01d4cb5d68cba5ab2e0f5e18ca159ff1e79e8
+  # iOSoSD: the iDroid release this tree is merged from (a tag such as v0.10), or "beta" where it
+  # is merged from iDroid's main. Where the iOS parts' sources are still that release's, they are
+  # taken from its APK, with no Mac (ios-kept). For "beta", iDroid's moving beta release names
+  # the commit its APK is built from ("iDroid beta 0.10-268-g1f53050"): the parts are taken only
+  # where their sources at that commit are ours, as for a tag. GPU31 is merged from 8561226.
+  IDROID_BASE: beta
 
 jobs:
   ios-kept:
@@ -96,24 +95,33 @@ jobs:
         run: |
           if [[ "$TAG" =~ ^v[0-9][0-9.]*$ ]]; then
             git fetch -q --depth=1 https://github.com/tiann/iDroid.git "refs/tags/$TAG:refs/tags/upstream-$TAG"
-            BASE="upstream-$TAG" URL="https://github.com/tiann/iDroid/releases/download/$TAG/iDroid-$TAG.apk" WANT=
-          elif [[ "$TAG" =~ ^[0-9a-f]{40}$ ]]; then
-            git fetch -q --depth=1 https://github.com/tiann/iDroid.git "$TAG"
-            BASE="$TAG" URL="https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk"
-            WANT="$IDROID_BASE_APK_SHA256"
+            BASE="upstream-$TAG" URL="https://github.com/tiann/iDroid/releases/download/$TAG/iDroid-$TAG.apk"
+          elif [ "$TAG" = beta ]; then
+            beta_commit() {
+              curl -fsSL --retry 3 https://api.github.com/repos/tiann/iDroid/releases/tags/beta |
+                python3 -c 'import json,re,sys; m=re.search(r"-g([0-9a-f]{7,40})\b", json.load(sys.stdin)["name"]); print(m.group(1) if m else "")'
+            }
+            SHORT=$(beta_commit)
+            [ -n "$SHORT" ] || { echo "::notice::iDroid's beta release names no commit: built on a Mac"; exit 0; }
+            git fetch -q --depth=200 https://github.com/tiann/iDroid.git main
+            BASE=$(git rev-parse --verify -q "$SHORT^{commit}") ||
+              { echo "::notice::iDroid's beta $SHORT is not on its main: built on a Mac"; exit 0; }
+            URL="https://github.com/tiann/iDroid/releases/download/beta/iDroid-beta.apk"
           else
-            echo "::error::not a release tag or commit: $TAG"; exit 1
+            echo "::error::not a release tag or beta: $TAG"; exit 1
           fi
           git diff --quiet "$BASE" HEAD -- guest site/idroid-logo.svg scripts/build-camera.sh \
             scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
             scripts/build-location.sh \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle \
-            || { echo "::notice::the iOS parts' sources differ from iDroid $TAG's: built on a Mac"; exit 0; }
+            || { echo "::notice::the iOS parts' sources differ from iDroid $TAG's ($BASE): built on a Mac"; exit 0; }
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/idroid.apk" "$URL"
-          GOT=$(sha256sum "$RUNNER_TEMP/idroid.apk" | cut -d' ' -f1); echo "$GOT"
-          if [ -n "$WANT" ] && [ "$GOT" != "$WANT" ]; then
-            echo "::notice::iDroid's beta APK is no longer $TAG's build: built on a Mac"; exit 0
+          sha256sum "$RUNNER_TEMP/idroid.apk"
+          # The beta APK may have been replaced while this ran: then it is another commit's.
+          if [ "$TAG" = beta ] && [ "$(beta_commit)" != "$SHORT" ]; then
+            echo "::notice::iDroid's beta moved on during the download: built on a Mac"; exit 0
           fi
+          echo "::notice::iOS parts from iDroid $TAG ($BASE)"
           scripts/ios-parts-from-apk.sh "$RUNNER_TEMP/idroid.apk"
           echo "taken=true" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/save@v6
