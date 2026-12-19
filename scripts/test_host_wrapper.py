@@ -25,6 +25,7 @@ EXPECTED_HOST_ORDER = [
     "proclifecycle",
     "procsignaltest",
     "waittest",
+    "rlimittest",
     "socktest",
     "netiftest",
     "stattest",

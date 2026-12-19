@@ -3,52 +3,23 @@ From: FujiwaraSora-tha <FujiwaraSora-tha@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 09:34:08 +0700
 Subject: [PATCH] sd680: render on the Adreno 610 under Turnip
 
-16-bit storage is optional (the word form where the device lacks it),
-and a raster order group refused for want of pixel interlock falls back
-to the copy form, so backboardd's compositor pipelines are made.
+A raster order group refused for want of pixel interlock falls back to
+the copy form, so backboardd's compositor pipelines are made. (16-bit
+storage is optional upstream now, 16-bit-storage-buffer-access-leaves-
+the-floor-Adreno.patch.)
 
-The feedback loop is no longer turned off here for every GPU: on the
-Adreno 610 the app has the shim hide its extensions
+The feedback loop is not turned off here for every GPU: on the Adreno
+610 the app has the shim hide its extensions
 (IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1), and colours are read through
 input attachments there.
 
 Signed-off-by: FujiwaraSora-tha <FujiwaraSora-tha@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/floor.rs      |  6 +++--
  crates/metal2vulkan-runtime/src/render.rs     | 25 +++++++++++++++++--
  .../lower/stage_io/extended_unorm_color.rs    |  1 +
  .../src/pipeline/extended_blend.rs            | 20 +++++++++------
- 4 files changed, 41 insertions(+), 11 deletions(-)
+ 3 files changed, 37 insertions(+), 9 deletions(-)
 
-diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index db98fca6860abde682c437b76edd390149323b6d..157f50bc37c43284812fc0370bbcaaa0f099b499 100644
---- a/crates/metal2vulkan-runtime/src/floor.rs
-+++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -792,13 +792,12 @@ pub(crate) const REQUIRED: &[Feature] = &[
-     // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
-     // requires it of every device.
-     feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
--    // The translator's shaders: 8-, 16- and 64-bit integers, 16-bit values in buffers,
-+    // The translator's shaders: 8-, 16- and 64-bit integers,
-     // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
-     // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
-     // out (plain arrays and scalars), which needs no feature.
-     feature!(core.shader_int16 => ShaderInt16),
-     feature!(vulkan12.shader_int8 => ShaderInt8),
--    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
-     feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
-     feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
-     feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
-@@ -923,6 +922,9 @@ pub(crate) const PORTABILITY_STATED: &[Feature] = &[
- /// The features the runtime uses only where the device reports them. Each answer chooses one of
- /// two forms; no other feature does.
- pub(crate) const OPTIONAL: &[Feature] = &[
-+    // 16-bit values in buffers (sd680): one narrow access where the device reports it, else
-+    // the translator's word form, as the profile it derives from the device decides.
-+    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
-     feature!(vulkan12.shader_float16 => ShaderFloat16),
-     feature!(core.shader_storage_image_read_without_format => ShaderStorageImageReadWithoutFormat),
-     feature!(vulkan12.shader_buffer_int64_atomics => ShaderBufferInt64Atomics),
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
 index f120d0e4a39d11c88422627b84d2cfed12dcf30d..df06583adfd8c499b576f46a4dc7a22525766632 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
@@ -98,10 +69,10 @@ index f120d0e4a39d11c88422627b84d2cfed12dcf30d..df06583adfd8c499b576f46a4dc7a225
      let Error::Translation { error: inner, .. } = error else {
          return false;
 diff --git a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-index 13999f391e1006bb62e04c12ec8992ee1355177e..ea84d3e9e3def450965b8989fddf6ade8d7efc53 100644
+index e82a7e670d17c36e7642ffde1adbaa2e111027c5..9c4cd99c6254ab2e6da1c1834f3b02e8f607413d 100644
 --- a/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
 +++ b/crates/metal2vulkan/src/lower/stage_io/extended_unorm_color.rs
-@@ -151,6 +151,7 @@ fn can_read_color_in_place(cx: &SelectCx<'_>, color: u32) -> bool {
+@@ -152,6 +152,7 @@ fn can_read_color_in_place(cx: &SelectCx<'_>, color: u32) -> bool {
  }
  
  fn refused_blend(e: ExtendedUnormColor) -> Error {

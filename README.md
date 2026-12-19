@@ -79,7 +79,7 @@ works and those instructions are emulated one by one instead: slower, same resul
 | **RCpc** | Emulated when they trap, then rewritten in place. |
 | **FP16 arithmetic** | Emulated in single or double precision (`kernel/isa_fp16.inc`, `kernel/fp16_tramp.cpp`). |
 | **Pointer authentication** | As in iDroid v0.7; besides, `fwprep` rewrites corecrypto and reseals its FIPS checksum, so its self-test passes. |
-| **GPU features** (Adreno 610 & others) | 16-bit storage optional and a fallback for raster order groups (`gpu/patches/metal2vulkan/sd680-*`); on the Adreno 610 only, the attachment feedback loop is hidden (`IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1`, `app/src/dev/idroid/panel/Gpu.java`), so other GPUs keep it. |
+| **GPU features** (Adreno 610 & others) | a fallback for raster order groups (`gpu/patches/metal2vulkan/sd680-*`; 16-bit storage is optional upstream now); on the Adreno 610 only, the attachment feedback loop is hidden (`IDROID_VULKAN_HIDE_FEEDBACK_LOOP=1`, `app/src/dev/idroid/panel/Gpu.java`), so other GPUs keep it. |
 | **Memory** (6 GB+) | The code pages `ikernel` patches are shared between all iOS processes from one file instead of copied into each (about 1 GB saved for 100 processes), and more background services are off. |
 
 Also: files under `/proc` are read without stdio (`kernel/rawfile.h`), which stopped boots
