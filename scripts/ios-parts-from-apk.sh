@@ -20,7 +20,7 @@ A=$T/assets
 need() { [ -e "$1" ] || { echo "ios-parts-from-apk.sh: no $1 in the APK" >&2; exit 1; }; }
 for p in camera/ISP.mediacapture audio/iDroidAudio.driver audio-mac/iDroidAudio.driver \
          daemons/idroid-installd daemons/idroid-pkgclient daemons/idroid-map-snapshot.dylib daemons/idroid-sensors.dylib \
-         daemons/idroid-dns daemons/idroid-location daemons-mac/idroid-dns share/Payload \
+         daemons/idroid-dns daemons/idroid-location daemons-mac/idroid-dns daemons-mac/idroid-mac-input share/Payload \
          gamepad/GamepadOutput.plugin \
          gpu/reims-graphics.bundle gpu-watch/reims-graphics.bundle gpu-mac/reims-graphics.bundle; do
   need "$A/$p"
@@ -37,6 +37,7 @@ cp -R "$A/gamepad/GamepadOutput.plugin" build/guest-gamepad/
 cp "$A/daemons/idroid-installd" "$A/daemons/idroid-pkgclient" "$A/daemons/idroid-map-snapshot.dylib" "$A/daemons/idroid-sensors.dylib" \
   build/guest-installer/
 cp -R "$A/share/Payload" build/guest-installer/share/
+cp "$A/daemons-mac/idroid-mac-input" build/guest-installer/
 cp "$A/daemons/idroid-dns" build/guest-dns/
 cp "$A/daemons-mac/idroid-dns" build/guest-dns/idroid-dns-mac
 cp "$A/daemons/idroid-location" build/guest-location/
